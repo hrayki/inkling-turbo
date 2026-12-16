@@ -73,6 +73,8 @@ run_case() {
         -m "$MODEL" \
         -t "$N_PHYS" -tb "$N_PHYS" \
         -c "$CTX" -n "$N_PRED" \
+        -b 512 -ub 256 \
+        -nr \
         -ctk q8_0 -ctv q8_0 -fa on \
         -fit off --no-warmup \
         --temp 0.0 --seed 42 \

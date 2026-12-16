@@ -1926,7 +1926,10 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         __func__, load_mode_name);
 
     // build a list of buffer types for the CPU and GPU devices
-    pimpl->cpu_buft_list = make_cpu_buft_list(devices, params.use_extra_bufts, params.no_host);
+    // Disable CPU weight repacking when CPU-RAM MoE cache is enabled so Q4_K/Q5_K/Q8_0 experts stay
+    // zero-copy mmap-backed instead of duplicating gigabytes into anonymous RAM
+    const bool use_extra_bufts = params.use_extra_bufts && (params.cpu_moe_cache_mib == 0);
+    pimpl->cpu_buft_list = make_cpu_buft_list(devices, use_extra_bufts, params.no_host);
     for (const auto & dev : devices) {
         buft_list_t buft_list = make_gpu_buft_list(dev.dev, split_mode, tensor_split);
         // add CPU buffer types as a fallback

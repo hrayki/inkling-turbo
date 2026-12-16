@@ -58,6 +58,8 @@ exec taskset -c "$PHYS_CPUS" "$BIN" \
     -m "$MODEL" \
     -t "$N_PHYS" -tb "$N_PHYS" \
     -c "${CTX:-8192}" \
+    -b 512 -ub 256 \
+    -nr \
     -ctk q8_0 -ctv q8_0 -fa on \
     -fit off \
     --cpu-moe-cache-mib "$CACHE_MIB" \

@@ -615,15 +615,38 @@ void * ggml_cpu_moe_cache_create(
         return nullptr;
     }
 
+    // Release any pre-existing OS page cache for mmap'd expert ranges BEFORE querying MemAvailable
+    // or allocating RAM slabs, so Linux doesn't double-cache or spike PSI into systemd-oomd.
+    {
+        long ps = sysconf(_SC_PAGESIZE);
+        const size_t pg = (ps > 0 && ((size_t) ps & ((size_t) ps - 1)) == 0) ? std::max<size_t>(kMinAlign, (size_t) ps) : kMinAlign;
+        for (int32_t i = 0; i < n_layers; ++i) {
+            for (int32_t t = 0; t < layers[i].n_tensors; ++t) {
+                if (layers[i].tensors[t].data && layers[i].tensors[t].expert_stride > 0 && layers[i].tensors[t].n_experts > 0) {
+                    const uintptr_t addr = (uintptr_t) layers[i].tensors[t].data;
+                    const size_t len     = layers[i].tensors[t].expert_stride * (size_t) layers[i].tensors[t].n_experts;
+                    const uintptr_t beg  = addr & ~(pg - 1);
+                    const uintptr_t end  = align_up(addr + len, pg);
+                    (void) madvise((void *) beg, end - beg, MADV_DONTNEED);
+                }
+            }
+        }
+    }
+
     const size_t mem_avail = query_mem_available_bytes();
+    const size_t oom_headroom = 2560ull * 1024 * 1024; // preserve 2.5 GiB for OS + desktop + KV + systemd-oomd safety
     if (auto_mode != 0 && budget_bytes == 0) {
         if (mem_avail == 0 || (double) total_expert_bytes <= 0.85 * (double) mem_avail) {
             GGML_LOG_INFO("cpu_moe_cache: auto mode skipped (%.2f GiB experts fit in %.2f GiB MemAvailable)\n",
                 total_expert_bytes / 1073741824.0, mem_avail / 1073741824.0);
             return nullptr;
         }
-        const size_t headroom = 2560ull * 1024 * 1024; // preserve 2.5 GiB for OS + desktop + KV cache (no zram thrash)
-        budget_bytes = (mem_avail > headroom + 512ull * 1024 * 1024) ? (mem_avail - headroom) : (512ull * 1024 * 1024);
+        budget_bytes = (mem_avail > oom_headroom + 512ull * 1024 * 1024) ? (mem_avail - oom_headroom) : (512ull * 1024 * 1024);
+    } else if (mem_avail > oom_headroom + 512ull * 1024 * 1024 && budget_bytes > mem_avail - oom_headroom) {
+        const size_t safe_cap = mem_avail - oom_headroom;
+        GGML_LOG_WARN("cpu_moe_cache: clamping requested %.2f GiB budget to %.2f GiB (MemAvailable=%.2f GiB, keeping 2.5 GiB OOM headroom)\n",
+            budget_bytes / 1073741824.0, safe_cap / 1073741824.0, mem_avail / 1073741824.0);
+        budget_bytes = safe_cap;
     }
 
     // Clamp budget to total expert bytes (plus ~2% alignment padding)
@@ -746,9 +769,7 @@ void * ggml_cpu_moe_cache_create(
             return nullptr;
         }
         p.slab = (uint8_t *) raw;
-        // Request transparent huge pages to cut TLB misses across multi-GB RAM slab
-        (void) madvise(p.slab, p.slab_size, MADV_HUGEPAGE);
-        memset(p.slab, 0, p.slab_size); // fault pages upfront into RAM cleanly
+        // Let pages fault lazily on O_DIRECT fills (avoid upfront memset + THP compaction PSI spikes that trip systemd-oomd)
 
         std::vector<float> boosts(p.layers.size());
         for (size_t il = 0; il < p.layers.size(); ++il) {
@@ -771,17 +792,6 @@ void * ggml_cpu_moe_cache_create(
         }
 #endif
         total_allocated += p.slab_size;
-
-        // Release mmap'd OS page cache for all cached tensors so Linux doesn't double-cache or swap to zram
-        for (const auto & l : p.layers) {
-            for (int32_t t = 0; t < p.n_tensors; ++t) {
-                const uintptr_t addr = (uintptr_t) l.tensors[t].data;
-                const size_t len     = l.tensors[t].expert_stride * (size_t) l.n_experts;
-                const uintptr_t beg  = addr & ~(p.align - 1);
-                const uintptr_t end  = align_up(addr + len, p.align);
-                (void) madvise((void *) beg, end - beg, MADV_DONTNEED);
-            }
-        }
 
         int n_looped = 0;
         for (const auto & l : p.layers) {
