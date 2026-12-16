@@ -45,10 +45,9 @@ if (( HAS_CUDA == 1 )); then
     GPU_ARGS=(
         -ngl 99
         -cmoe
-        -ot "token_embd\.=CPU"
-        -ot "blk\.(20|21|22|23)\.attn_.*=CPU"
+        -ot "token_embd\.=CPU,blk\.([0-5]|1[89]|2[0-3])\.attn_.*=CPU"
     )
-    DRAFT_NGL=(-ngld 99)
+    DRAFT_NGL=(-ngld 3)
 fi
 
 DRAFT_ARGS=()
@@ -62,8 +61,8 @@ EXTRA_ARGS=(--jinja --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0)
 exec taskset -c "$PHYS_CPUS" "$BIN" \
     -m "$MODEL" \
     -t "$N_PHYS" -tb "$N_PHYS" \
-    -c "${CTX:-8192}" \
-    -b 512 -ub 256 \
+    -c "${CTX:-4096}" \
+    -b 128 -ub 32 \
     -nr \
     -ctk q8_0 -ctv q8_0 -fa on \
     -fit off \
