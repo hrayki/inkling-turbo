@@ -501,6 +501,9 @@ static ggml_cuda_device_info ggml_cuda_init() {
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 
     if (ggml_cuda_highest_compiled_arch(GGML_CUDA_CC_TURING) >= GGML_CUDA_CC_TURING && !turing_devices_without_mma.empty()) {
+#if defined(GGML_CUDA_NO_TURING_MMA)
+        GGML_LOG_INFO("TU117 / MX450 native DP4a mode active (GGML_CUDA_NO_TURING_MMA=ON): skipping emulated Turing Tensor Core paths.\n");
+#else
         GGML_LOG_INFO("The following devices will have suboptimal performance due to a lack of tensor cores:\n");
         for (size_t device_pos = 0; device_pos < turing_devices_without_mma.size(); device_pos++) {
             GGML_LOG_INFO(
@@ -514,6 +517,7 @@ static ggml_cuda_device_info ggml_cuda_init() {
         GGML_LOG_INFO(
             "Consider compiling with -DCMAKE_CUDA_ARCHITECTURES=\"61-virtual;80-virtual\" and -DGGML_CUDA_FORCE_MMQ=ON to force the use of the Pascal code for Turing.\n");
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 13000
+#endif // defined(GGML_CUDA_NO_TURING_MMA)
     }
 
     for (int id = 0; id < info.device_count; ++id) {

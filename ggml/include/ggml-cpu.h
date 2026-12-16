@@ -147,6 +147,31 @@ extern "C" {
     GGML_BACKEND_API void ggml_cpu_fp32_to_bf16(const float *, ggml_bf16_t *, int64_t);
     GGML_BACKEND_API void ggml_cpu_bf16_to_fp32(const ggml_bf16_t *, float *, int64_t);
 
+    // CPU-RAM ClassLRU + io_uring O_DIRECT MoE expert cache (queried via ggml_backend_reg_get_proc_address)
+    #define GGML_CPU_MOE_MAX_TENSORS 4
+    typedef struct ggml_cpu_moe_tensor_desc {
+        const void * data;
+        const char * file_path;
+        uint64_t     file_offset;
+        uint64_t     file_size;
+        size_t       expert_stride;
+        int32_t      n_experts;
+    } ggml_cpu_moe_tensor_desc;
+
+    typedef struct ggml_cpu_moe_layer_desc {
+        int32_t                  phys_layer;
+        float                    loop_weight;
+        int32_t                  n_tensors;
+        ggml_cpu_moe_tensor_desc tensors[GGML_CPU_MOE_MAX_TENSORS];
+    } ggml_cpu_moe_layer_desc;
+
+    typedef void * (*ggml_cpu_moe_cache_create_t)(
+        const ggml_cpu_moe_layer_desc * layers,
+        int32_t                         n_layers,
+        size_t                          budget_bytes,
+        int32_t                         auto_mode);
+    typedef void (*ggml_cpu_moe_cache_destroy_t)(void * handle);
+
 #ifdef __cplusplus
 }
 #endif

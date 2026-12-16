@@ -24,6 +24,7 @@
 
 #include "ggml.h"
 #include "ggml-cpp.h"
+#include "ggml-cpu.h"
 
 #include <algorithm>
 #include <cassert>
@@ -1471,7 +1472,6 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 
 struct llama_model::impl {
     impl() = default;
-    ~impl() = default;
 
     uint64_t n_elements = 0;
 
@@ -1507,6 +1507,17 @@ struct llama_model::impl {
     bool has_tensor_overrides;
 
     std::vector<float> tensor_split_owned;
+
+    // CPU-RAM ClassLRU + io_uring O_DIRECT MoE expert cache (declared after mappings so destroyed before unmap)
+    void *                        cpu_moe_cache         = nullptr;
+    ggml_cpu_moe_cache_destroy_t  cpu_moe_cache_destroy = nullptr;
+
+    ~impl() {
+        if (cpu_moe_cache && cpu_moe_cache_destroy) {
+            cpu_moe_cache_destroy(cpu_moe_cache);
+            cpu_moe_cache = nullptr;
+        }
+    }
 };
 
 bool llama_prec_policy::apply(ggml_tensor * res, const ggml_tensor * w) const {
@@ -2211,6 +2222,108 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+
+    // Optional CPU-RAM ClassLRU + io_uring O_DIRECT MoE expert cache for oversized mmap models
+    {
+        int64_t cache_mib = params.cpu_moe_cache_mib;
+        if (cache_mib == 0) {
+            if (const char * env = getenv("LLAMA_CPU_MOE_CACHE_MIB"); env != nullptr && *env != '\0') {
+                if (strcmp(env, "auto") == 0 || strcmp(env, "AUTO") == 0) {
+                    cache_mib = -1;
+                } else {
+                    cache_mib = std::strtoll(env, nullptr, 10);
+                }
+            }
+        }
+        if (cache_mib != 0 && !pimpl->mappings.empty() && !layers.empty()) {
+            ggml_backend_dev_t cdev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            ggml_backend_reg_t creg = cdev ? ggml_backend_dev_backend_reg(cdev) : nullptr;
+            auto fn_create  = creg ? (ggml_cpu_moe_cache_create_t)  ggml_backend_reg_get_proc_address(creg, "ggml_cpu_moe_cache_create")  : nullptr;
+            auto fn_destroy = creg ? (ggml_cpu_moe_cache_destroy_t) ggml_backend_reg_get_proc_address(creg, "ggml_cpu_moe_cache_destroy") : nullptr;
+
+            if (fn_create && fn_destroy) {
+                const auto mappings_view = get_mappings();
+
+                // Count visits per unique expert weight pointer to detect looped layers (e.g. Inkling 2 Mini layers 6..17 = 3x!)
+                std::unordered_map<const void *, int> visit_count;
+                for (const auto & layer : layers) {
+                    ggml_tensor * key_t = layer.ffn_gate_up_exps ? layer.ffn_gate_up_exps :
+                                          (layer.ffn_gate_exps ? layer.ffn_gate_exps : layer.ffn_up_exps);
+                    if (key_t && key_t->data) {
+                        visit_count[key_t->data]++;
+                    }
+                }
+
+                std::unordered_set<const void *> seen_layers;
+                std::vector<ggml_cpu_moe_layer_desc> descs;
+
+                for (size_t il = 0; il < layers.size(); ++il) {
+                    const auto & layer = layers[il];
+                    ggml_tensor * cands[GGML_CPU_MOE_MAX_TENSORS] = {
+                        layer.ffn_gate_up_exps,
+                        layer.ffn_gate_exps,
+                        layer.ffn_up_exps,
+                        layer.ffn_down_exps,
+                    };
+                    ggml_tensor * active_t[GGML_CPU_MOE_MAX_TENSORS];
+                    int32_t nt = 0;
+                    for (ggml_tensor * t : cands) {
+                        if (t != nullptr && t->data != nullptr && t->buffer != nullptr && ggml_backend_buffer_is_host(t->buffer)) {
+                            active_t[nt++] = t;
+                        }
+                    }
+                    if (nt == 0) {
+                        continue;
+                    }
+                    // Deduplicate virtual looped layers sharing physical tensors
+                    if (!seen_layers.insert(active_t[0]->data).second) {
+                        continue;
+                    }
+
+                    ggml_cpu_moe_layer_desc ld = {};
+                    ld.phys_layer  = (int32_t) il;
+                    ld.loop_weight = (float) std::max(1, visit_count[active_t[0]->data]);
+                    ld.n_tensors   = 0;
+
+                    bool all_mapped = true;
+                    for (int32_t k = 0; k < nt; ++k) {
+                        ggml_tensor * t = active_t[k];
+                        const uint8_t * ptr = (const uint8_t *) t->data;
+                        const size_t nbytes = ggml_nbytes(t);
+                        bool found = false;
+                        for (const auto & m : mappings_view) {
+                            const uint8_t * base = (const uint8_t *) m.addr;
+                            if (ptr >= base && ptr + nbytes <= base + m.size) {
+                                auto & td = ld.tensors[ld.n_tensors++];
+                                td.data          = t->data;
+                                td.file_path     = m.path.c_str();
+                                td.file_offset   = (uint64_t) (ptr - base);
+                                td.file_size     = (uint64_t) m.size;
+                                td.expert_stride = t->nb[2];
+                                td.n_experts     = (int32_t) t->ne[2];
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            all_mapped = false;
+                            break;
+                        }
+                    }
+                    if (all_mapped && ld.n_tensors > 0) {
+                        descs.push_back(ld);
+                    }
+                }
+
+                if (!descs.empty()) {
+                    const size_t budget = cache_mib > 0 ? (size_t) cache_mib * 1024ull * 1024ull : 0;
+                    const int32_t auto_mode = cache_mib < 0 ? 1 : 0;
+                    pimpl->cpu_moe_cache         = fn_create(descs.data(), (int32_t) descs.size(), budget, auto_mode);
+                    pimpl->cpu_moe_cache_destroy = fn_destroy;
+                }
+            }
+        }
+    }
 
     return true;
 }
@@ -3742,6 +3855,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback           =*/ nullptr,
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
+        /*.cpu_moe_cache_mib           =*/ 0,
         /*.vocab_only                  =*/ false,
         /*.check_tensors               =*/ false,
         /*.use_extra_bufts             =*/ true,

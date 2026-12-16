@@ -3,6 +3,7 @@
 #include "ggml-cpu.h"
 #include "repack.h"
 #include "traits.h"
+#include "moe-ram-cache.h"
 #include "ggml-impl.h"
 #include "amx/amx.h"
 
@@ -794,6 +795,12 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     }
     if (strcmp(name, "ggml_backend_cpu_set_threadpool") == 0) {
         return (void *)ggml_backend_cpu_set_threadpool;
+    }
+    if (strcmp(name, "ggml_cpu_moe_cache_create") == 0) {
+        return (void *)ggml_cpu_moe_cache_create;
+    }
+    if (strcmp(name, "ggml_cpu_moe_cache_destroy") == 0) {
+        return (void *)ggml_cpu_moe_cache_destroy;
     }
 
     return NULL;

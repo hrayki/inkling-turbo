@@ -45,6 +45,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/tiled/tiled.h
         ggml-cpu/tiled/tiled-kernel.cpp
         ggml-cpu/tiled/tiled-kernel.h
+        ggml-cpu/moe-ram-cache.cpp
+        ggml-cpu/moe-ram-cache.h
         ggml-cpu/ggml-cpu-impl.h
         ggml-cpu/common.h
         ggml-cpu/binary-ops.h
@@ -97,6 +99,19 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_CPU_HBM)
 
         target_link_libraries(${GGML_CPU_NAME} PUBLIC memkind)
+    endif()
+
+    if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_path(GGML_URING_INCLUDE_DIR liburing.h)
+        find_library(GGML_URING_LIBRARY uring)
+        if (GGML_URING_INCLUDE_DIR AND GGML_URING_LIBRARY)
+            message(STATUS "CPU MoE RAM cache: io_uring enabled (${GGML_URING_LIBRARY})")
+            target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_IO_URING)
+            target_include_directories(${GGML_CPU_NAME} PRIVATE ${GGML_URING_INCLUDE_DIR})
+            target_link_libraries(${GGML_CPU_NAME} PRIVATE ${GGML_URING_LIBRARY})
+        else()
+            message(STATUS "CPU MoE RAM cache: liburing not found, using O_DIRECT pread fallback")
+        endif()
     endif()
 
     if (GGML_SYSTEM_ARCH STREQUAL "ARM")

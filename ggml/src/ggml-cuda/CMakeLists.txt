@@ -143,6 +143,11 @@ if (CUDAToolkit_FOUND)
         add_compile_definitions(GGML_CUDA_FORCE_CUBLAS)
     endif()
 
+    if (GGML_CUDA_NO_TURING_MMA)
+        message(STATUS "CUDA: GGML_CUDA_NO_TURING_MMA=ON (native DP4a / non-MMA kernels for TU117 MX450/GTX 16xx)")
+        add_compile_definitions(GGML_CUDA_NO_TURING_MMA)
+    endif()
+
     if (GGML_CUDA_NO_VMM)
         add_compile_definitions(GGML_CUDA_NO_VMM)
     endif()

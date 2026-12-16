@@ -2801,6 +2801,16 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_MOE_CACHE_MIB"));
     add_opt(common_arg(
+        {"--cpu-moe-cache-mib"}, "N",
+        "CPU RAM ClassLRU + io_uring O_DIRECT cache size in MiB for oversized mmap MoE experts (-1 = auto, 0 = disabled, default: 0)",
+        [](common_params & params, int value) {
+            if (value < -1) {
+                throw std::invalid_argument("invalid value");
+            }
+            params.cpu_moe_cache_mib = (int64_t) value;
+        }
+    ).set_env("LLAMA_ARG_CPU_MOE_CACHE_MIB"));
+    add_opt(common_arg(
         {"--moe-cache-cpu-share"}, "F",
         string_format("share of the MoE cache misses that the CPU computes from the host experts instead of uploading them to the GPU once the cache is full, from 0 to 1 (default: %.2f)", (double) params.moe_cache_cpu_share),
         [](common_params & params, const std::string & value) {

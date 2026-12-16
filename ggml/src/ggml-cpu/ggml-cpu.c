@@ -15,6 +15,10 @@
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
+#include "moe-ram-cache.h"
+#if defined(__x86_64__) || defined(_M_X64)
+#include "arch/x86/nvfp4_avx512.h"
+#endif
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -1730,6 +1734,122 @@ static void ggml_compute_forward_mul_mat_id_scale(
     }
 }
 
+static void ggml_compute_forward_mul_mat_id_one_expert(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst,
+        const int64_t cur_a,
+        const int64_t cne1,
+        const char * src0_cur,
+        const struct mmid_row_mapping * matrix_rows,
+        char (*atomic_current_chunk)[CACHE_LINE_SIZE],
+        char * tiled_scratch,
+        const bool fuse_nvfp4_scale,
+        const bool src1_cont,
+        const size_t row_size,
+        const void * wdata) {
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+    const struct ggml_tensor * ids  = dst->src[2];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    if (!params->use_ref && src0->type == GGML_TYPE_NVFP4 && dst->type == GGML_TYPE_F32 &&
+            (ne00 % QK_NVFP4) == 0 && (ne00 / QK_NVFP4) <= GGML_NVFP4_MAX_NB) {
+        const int64_t ir0_start = (ne01 * ith) / nth;
+        const int64_t ir0_end   = (ne01 * (ith + 1)) / nth;
+        if (ir0_start < ir0_end) {
+            const int nb = (int) (ne00 / QK_NVFP4);
+            float expert_scale = 1.0f;
+            if (fuse_nvfp4_scale && dst->src[3] != NULL) {
+                const struct ggml_tensor * sc = dst->src[3];
+                const char * sd = (const char *) sc->data;
+                expert_scale = *(const float *) (sd + (ggml_nelements(sc) == ne02 ? cur_a * sc->nb[0] : 0));
+            }
+            static _Thread_local ggml_nvfp4_packed_y_t py;
+            const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
+            for (int64_t ir1_off = 0; ir1_off < cne1; ir1_off += GGML_NVFP4_MAX_K) {
+                const int K = (int) MIN((int64_t) GGML_NVFP4_MAX_K, cne1 - ir1_off);
+                const block_q8_0 * y_ptrs[GGML_NVFP4_MAX_K];
+                float * dst_ptrs[GGML_NVFP4_MAX_K];
+                for (int k = 0; k < K; ++k) {
+                    const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1_off + k);
+                    const int64_t i11 = rm.i1 % ne11;
+                    const int64_t i12 = rm.i2;
+                    const char * src1_col = (const char *) wdata +
+                        (src1_cont || src1->type != vec_dot_type
+                        ? (i11 + i12 * ne11) * row_size
+                        : (i11 * nb11 + i12 * nb12));
+                    y_ptrs[k]   = (const block_q8_0 *) src1_col;
+                    dst_ptrs[k] = (float *) ((char *) dst->data + (rm.i1 * nb1 + i12 * nb2));
+                }
+                ggml_nvfp4_pack_y_strip_avx512(&py, y_ptrs, K, nb);
+                ggml_nvfp4_gemm_strip_avx512(src0_cur, nb01, ir0_start, ir0_end, nb, &py, dst_ptrs, K, expert_scale);
+            }
+        }
+        return;
+    }
+#endif
+    GGML_UNUSED(fuse_nvfp4_scale);
+
+    // tiled takes over if profitable for this expert (see tiled.h)
+    if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch, src0_cur)) {
+        return;
+    }
+
+    const int64_t nr0 = ne01;
+    const int64_t nr1 = cne1;
+
+    int chunk_size = 16;
+    if (nr0 == 1 || nr1 == 1) {
+        chunk_size = 64;
+    }
+
+    // disable for NUMA
+    const bool disable_chunking = ggml_is_numa();
+
+    int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
+    int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
+
+    if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
+        nchunk0 = nr0 > nr1 ? nth : 1;
+        nchunk1 = nr0 > nr1 ? 1 : nth;
+    }
+
+    const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
+    const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
+
+    int current_chunk = ith;
+
+    atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
+
+    while (current_chunk < nchunk0 * nchunk1) {
+        const int64_t ith0 = current_chunk % nchunk0;
+        const int64_t ith1 = current_chunk / nchunk0;
+
+        const int64_t ir0_start = dr0 * ith0;
+        const int64_t ir0_end = MIN(ir0_start + dr0, nr0);
+
+        const int64_t ir1_start = dr1 * ith1;
+        const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
+
+        ggml_compute_forward_mul_mat_id_one_chunk(
+            dst, src0, src1, ids, cur_a,
+            ir0_start, ir0_end, ir1_start, ir1_end,
+            src0_cur, matrix_rows, row_size, src1_cont, wdata
+        );
+
+        if (nth >= nchunk0 * nchunk1) {
+            break;
+        }
+
+        current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
+    }
+}
+
 static void ggml_compute_forward_mul_mat_id(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1850,6 +1970,10 @@ static void ggml_compute_forward_mul_mat_id(
                 matrix_row_counts[i02] += 1;
             }
         }
+        // CPU-RAM ClassLRU + io_uring O_DIRECT expert cache: partition hits vs misses and submit async reads BEFORE barrier 1
+        if (ggml_cpu_moe_cache_active()) {
+            (void) ggml_cpu_moe_cache_begin(src0->data, matrix_row_counts, n_as);
+        }
     }
 
     // reset current_chunk
@@ -1860,73 +1984,63 @@ static void ggml_compute_forward_mul_mat_id(
 
     ggml_barrier(params->threadpool);
 
-    for (int cur_a = 0; cur_a < n_as; ++cur_a) {
-        const int64_t cne1 = matrix_row_counts[cur_a];
+    const void * wdata_eval = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+    const size_t row_size_eval = ggml_row_size(vec_dot_type, ne10);
 
-        if (cne1 == 0) {
-            continue;
+    bool fuse_nvfp4_scale = false;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    if (!params->use_ref && src0->type == GGML_TYPE_NVFP4 && dst->type == GGML_TYPE_F32 &&
+            (ne00 % QK_NVFP4) == 0 && (ne00 / QK_NVFP4) <= GGML_NVFP4_MAX_NB) {
+        const struct ggml_tensor * sc = dst->src[3];
+        const bool per_ch_exp = sc != NULL && sc->ne[0] == ne0 && sc->ne[1] == ne02;
+        fuse_nvfp4_scale = !per_ch_exp;
+    }
+#endif
+
+    ggml_cpu_moe_plan * moe_plan = ggml_cpu_moe_cache_active() ? ggml_cpu_moe_cache_get_plan(src0->data) : NULL;
+    if (moe_plan != NULL) {
+        // Phase A: compute all RAM-cache HIT experts while io_uring fills NVMe misses in parallel!
+        for (int32_t hi = 0; hi < moe_plan->n_hits; ++hi) {
+            const int32_t cur_a = moe_plan->hits[hi].expert_id;
+            const int64_t cne1  = matrix_row_counts[cur_a];
+            ggml_compute_forward_mul_mat_id_one_expert(
+                params, dst, cur_a, cne1, moe_plan->hits[hi].data_ptr,
+                matrix_rows, atomic_current_chunk, tiled_scratch,
+                fuse_nvfp4_scale, src1_cont, row_size_eval, wdata_eval);
         }
 
-        // tiled takes over if profitable for this expert (see tiled.h)
-        if (ggml_compute_forward_mul_mat_id_tiled(params, dst, cur_a, cne1, (const int32_t *) &MMID_MATRIX_ROW(cur_a, 0), tiled_scratch)) {
-            continue;
+        // Phase B: stream NVMe MISS experts out-of-order as each io_uring CQE completes
+        for (int32_t mi = 0; mi < moe_plan->n_misses; ++mi) {
+            const ggml_cpu_moe_exec_item item = ggml_cpu_moe_cache_acquire_miss(moe_plan, mi, ith);
+            const int32_t cur_a = item.expert_id;
+            const int64_t cne1  = matrix_row_counts[cur_a];
+            ggml_compute_forward_mul_mat_id_one_expert(
+                params, dst, cur_a, cne1, item.data_ptr,
+                matrix_rows, atomic_current_chunk, tiled_scratch,
+                fuse_nvfp4_scale, src1_cont, row_size_eval, wdata_eval);
         }
 
-        const char * src0_cur = (const char *) src0->data + cur_a * nb02;
-        const void * wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
-        const size_t row_size = ggml_row_size(vec_dot_type, ne10);
-
-        const int64_t nr0 = ne01;
-        const int64_t nr1 = cne1;
-
-        int chunk_size = 16;
-        if (nr0 == 1 || nr1 == 1) {
-            chunk_size = 64;
+        ggml_barrier(params->threadpool);
+        if (ith == 0) {
+            ggml_cpu_moe_cache_end(moe_plan);
         }
-
-        // disable for NUMA
-        const bool disable_chunking = ggml_is_numa();
-
-        int64_t nchunk0 = (nr0 + chunk_size - 1) / chunk_size;
-        int64_t nchunk1 = (nr1 + chunk_size - 1) / chunk_size;
-
-        if (nchunk0 * nchunk1 < nth * 4 || disable_chunking) {
-            nchunk0 = nr0 > nr1 ? nth : 1;
-            nchunk1 = nr0 > nr1 ? 1 : nth;
-        }
-
-        const int64_t dr0 = (nr0 + nchunk0 - 1) / nchunk0;
-        const int64_t dr1 = (nr1 + nchunk1 - 1) / nchunk1;
-
-        int current_chunk = ith;
-
-        atomic_int * current_chunk_ctr = (atomic_int *)(atomic_current_chunk + cur_a);
-
-        while (current_chunk < nchunk0 * nchunk1) {
-            const int64_t ith0 = current_chunk % nchunk0;
-            const int64_t ith1 = current_chunk / nchunk0;
-
-            const int64_t ir0_start = dr0 * ith0;
-            const int64_t ir0_end = MIN(ir0_start + dr0, nr0);
-
-            const int64_t ir1_start = dr1 * ith1;
-            const int64_t ir1_end = MIN(ir1_start + dr1, nr1);
-
-            ggml_compute_forward_mul_mat_id_one_chunk(
-                dst, src0, src1, ids, cur_a,
-                ir0_start, ir0_end, ir1_start, ir1_end,
-                src0_cur, matrix_rows, row_size, src1_cont, wdata
-            );
-
-            if (nth >= nchunk0 * nchunk1) {
-                break;
+    } else {
+        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+            const int64_t cne1 = matrix_row_counts[cur_a];
+            if (cne1 == 0) {
+                continue;
             }
-
-            current_chunk = atomic_fetch_add_explicit(current_chunk_ctr, 1, memory_order_relaxed);
+            const char * src0_cur = (const char *) src0->data + cur_a * nb02;
+            ggml_compute_forward_mul_mat_id_one_expert(
+                params, dst, cur_a, cne1, src0_cur,
+                matrix_rows, atomic_current_chunk, tiled_scratch,
+                fuse_nvfp4_scale, src1_cont, row_size_eval, wdata_eval);
         }
     }
 
-    ggml_compute_forward_mul_mat_id_scale(params, dst);
+    if (!fuse_nvfp4_scale) {
+        ggml_compute_forward_mul_mat_id_scale(params, dst);
+    }
 }
 
 /////////////////////////////////
