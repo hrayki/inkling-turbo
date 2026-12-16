@@ -12,8 +12,10 @@
 #include "ggml-backend-impl.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
+#include "inkling-prof.h"
 
 #include <assert.h>
+#include <atomic>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -23,6 +25,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#if defined(__linux__)
+#include <time.h>
+#endif
 
 #ifdef __APPLE__
 #include <sys/types.h>
@@ -2373,9 +2379,214 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     }
 }
 
+static struct inkling_prof_state {
+    struct sched_bucket {
+        uint64_t n_graphs     = 0;
+        uint64_t n_gpu_splits = 0;
+        uint64_t n_cpu_splits = 0;
+        uint64_t t_copy_ns    = 0;
+        uint64_t t_gpu_ns     = 0;
+        uint64_t t_cpu_ns     = 0;
+        uint64_t t_total_ns   = 0;
+    };
+    struct mm_bucket {
+        uint64_t calls       = 0;
+        uint64_t active_exps = 0;
+        uint64_t weight_bytes = 0;
+        uint64_t dt_ns       = 0;
+    };
+
+    sched_bucket sched[4];
+    mm_bucket    mmid_nvfp4;
+    mm_bucket    mmid_q5k;
+    mm_bucket    mmid_q80;
+    mm_bucket    mmid_other;
+    mm_bucket    mm_lmhead;
+    mm_bucket    mm_other;
+    uint64_t     op_calls[GGML_OP_COUNT] = {};
+    uint64_t     op_ns[GGML_OP_COUNT]    = {};
+
+    std::atomic<int> cur_phase{0};
+    bool dumped = false;
+} g_inkling_prof;
+
+static void inkling_prof_atexit(void) {
+    inkling_prof_dump();
+}
+
+bool inkling_prof_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char * v = getenv("INKLING_PROFILE");
+        cached = (v != nullptr && v[0] != '\0' && v[0] != '0') ? 1 : 0;
+        if (cached) {
+            atexit(inkling_prof_atexit);
+        }
+    }
+    return cached != 0;
+}
+
+uint64_t inkling_prof_now_ns(void) {
+#if defined(__linux__)
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+#else
+    return 0;
+#endif
+}
+
+void inkling_prof_set_phase(bool is_target, bool is_decode) {
+    const int p = (is_target ? 0 : 2) + (is_decode ? 1 : 0);
+    g_inkling_prof.cur_phase.store(p, std::memory_order_relaxed);
+}
+
+void inkling_prof_record_cpu_node(const struct ggml_tensor * node, uint64_t dt_ns) {
+    const int phase = g_inkling_prof.cur_phase.load(std::memory_order_relaxed);
+    if ((phase & 1) == 0) {
+        return;
+    }
+    if (node->op == GGML_OP_MUL_MAT_ID && node->src[0] && node->src[2]) {
+        const struct ggml_tensor * src0 = node->src[0];
+        const struct ggml_tensor * ids  = node->src[2];
+        const int64_t n_as = src0->ne[2];
+        uint8_t seen[512] = {};
+        uint64_t active = 0;
+        const int64_t n_ids = ids->ne[0];
+        const int64_t n_tok = ids->ne[1];
+        for (int64_t t = 0; t < n_tok; ++t) {
+            for (int64_t i = 0; i < n_ids; ++i) {
+                const int32_t e = *(const int32_t *) ((const char *) ids->data + t * ids->nb[1] + i * ids->nb[0]);
+                if (e >= 0 && e < n_as && e < 512 && !seen[e]) {
+                    seen[e] = 1;
+                    active++;
+                }
+            }
+        }
+        const uint64_t bytes = active * (uint64_t) src0->nb[2];
+        inkling_prof_state::mm_bucket * b = &g_inkling_prof.mmid_other;
+        if (src0->type == GGML_TYPE_NVFP4) {
+            b = &g_inkling_prof.mmid_nvfp4;
+        } else if (src0->type == GGML_TYPE_Q5_K) {
+            b = &g_inkling_prof.mmid_q5k;
+        } else if (src0->type == GGML_TYPE_Q8_0) {
+            b = &g_inkling_prof.mmid_q80;
+        }
+        b->calls++;
+        b->active_exps += active;
+        b->weight_bytes += bytes;
+        b->dt_ns += dt_ns;
+        return;
+    }
+    if (node->op == GGML_OP_MUL_MAT && node->src[0]) {
+        const struct ggml_tensor * src0 = node->src[0];
+        const uint64_t bytes = (uint64_t) ggml_nbytes(src0);
+        inkling_prof_state::mm_bucket * b = (src0->ne[1] > 50000) ? &g_inkling_prof.mm_lmhead : &g_inkling_prof.mm_other;
+        b->calls++;
+        b->weight_bytes += bytes;
+        b->dt_ns += dt_ns;
+        return;
+    }
+    if (node->op >= 0 && node->op < GGML_OP_COUNT) {
+        g_inkling_prof.op_calls[node->op]++;
+        g_inkling_prof.op_ns[node->op] += dt_ns;
+    }
+}
+
+void inkling_prof_dump(void) {
+    if (!inkling_prof_enabled() || g_inkling_prof.dumped) {
+        return;
+    }
+    g_inkling_prof.dumped = true;
+    static const char * names[4] = { "TARGET_PROMPT", "TARGET_DECODE", "DRAFT_PROMPT", "DRAFT_DECODE" };
+    fprintf(stderr, "\n=== INKLING_PROFILE SUMMARY ===\n");
+    for (int i = 0; i < 4; ++i) {
+        const auto & s = g_inkling_prof.sched[i];
+        if (s.n_graphs == 0) {
+            continue;
+        }
+        const double inv_g = 1.0 / (double) s.n_graphs;
+        fprintf(stderr, "SCHED %-13s: graphs=%llu splits=(gpu=%.1f cpu=%.1f) total=%.1fms (%.2fms/g) | gpu=%.1fms cpu=%.1fms copy_sync=%.1fms\n",
+            names[i], (unsigned long long) s.n_graphs,
+            s.n_gpu_splits * inv_g, s.n_cpu_splits * inv_g,
+            s.t_total_ns * 1e-6, s.t_total_ns * 1e-6 * inv_g,
+            s.t_gpu_ns * 1e-6, s.t_cpu_ns * 1e-6, s.t_copy_ns * 1e-6);
+    }
+    auto print_mm = [](const char * label, const inkling_prof_state::mm_bucket & b) {
+        if (b.calls == 0) {
+            return;
+        }
+        const double ms = b.dt_ns * 1e-6;
+        const double gb = b.weight_bytes * 1e-9;
+        const double gbps = ms > 1e-3 ? gb / (ms * 1e-3) : 0.0;
+        if (b.active_exps > 0) {
+            fprintf(stderr, "CPU %-16s: calls=%llu avg_exps=%.1f bytes=%.2fGB time=%.1fms (eff=%.2f GB/s)\n",
+                label, (unsigned long long) b.calls, (double) b.active_exps / (double) b.calls, gb, ms, gbps);
+        } else {
+            fprintf(stderr, "CPU %-16s: calls=%llu bytes=%.2fGB time=%.1fms (eff=%.2f GB/s)\n",
+                label, (unsigned long long) b.calls, gb, ms, gbps);
+        }
+    };
+    print_mm("MMID_NVFP4",  g_inkling_prof.mmid_nvfp4);
+    print_mm("MMID_Q5_K",   g_inkling_prof.mmid_q5k);
+    print_mm("MMID_Q8_0",   g_inkling_prof.mmid_q80);
+    print_mm("MMID_OTHER",  g_inkling_prof.mmid_other);
+    print_mm("MM_LM_HEAD",  g_inkling_prof.mm_lmhead);
+    print_mm("MM_OTHER",    g_inkling_prof.mm_other);
+
+    struct op_entry { int op; uint64_t ns; uint64_t calls; };
+    std::vector<op_entry> ops;
+    uint64_t other_total_ns = 0;
+    for (int op = 0; op < GGML_OP_COUNT; ++op) {
+        if (g_inkling_prof.op_calls[op] > 0) {
+            ops.push_back({ op, g_inkling_prof.op_ns[op], g_inkling_prof.op_calls[op] });
+            other_total_ns += g_inkling_prof.op_ns[op];
+        }
+    }
+    std::sort(ops.begin(), ops.end(), [](const op_entry & a, const op_entry & b) { return a.ns > b.ns; });
+    fprintf(stderr, "CPU OTHER_OPS_TOTAL : time=%.1fms (top ops below)\n", other_total_ns * 1e-6);
+    const size_t top_n = std::min<size_t>(10, ops.size());
+    for (size_t i = 0; i < top_n; ++i) {
+        fprintf(stderr, "  op %-14s: calls=%llu time=%.1fms\n",
+            ggml_op_name((enum ggml_op) ops[i].op),
+            (unsigned long long) ops[i].calls, ops[i].ns * 1e-6);
+    }
+    fprintf(stderr, "=== END INKLING_PROFILE ===\n");
+    fflush(stderr);
+}
+
 static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
     GGML_ASSERT(sched);
     struct ggml_backend_sched_split * splits = sched->splits;
+
+    const bool prof = inkling_prof_enabled();
+    int prof_phase = 0;
+    uint64_t prof_t_graph0 = 0;
+    if (prof) {
+        bool has_mmid = false;
+        int64_t max_tok = 0;
+        for (int s = 0; s < sched->n_splits; ++s) {
+            const struct ggml_cgraph * g = &splits[s].graph;
+            for (int n = 0; n < g->n_nodes; ++n) {
+                const struct ggml_tensor * t = g->nodes[n];
+                if (t->op == GGML_OP_MUL_MAT_ID && t->src[2]) {
+                    has_mmid = true;
+                    if (t->src[2]->ne[1] > max_tok) {
+                        max_tok = t->src[2]->ne[1];
+                    }
+                } else if (!has_mmid && t->op == GGML_OP_MUL_MAT && t->src[0] && t->src[1] && t->src[0]->ne[2] == 1 && t->src[1]->ne[2] == 1) {
+                    if (t->src[1]->ne[1] > max_tok) {
+                        max_tok = t->src[1]->ne[1];
+                    }
+                }
+            }
+        }
+        const bool is_decode = (max_tok > 0 && max_tok <= 8);
+        inkling_prof_set_phase(has_mmid, is_decode);
+        prof_phase = (has_mmid ? 0 : 2) + (is_decode ? 1 : 0);
+        g_inkling_prof.sched[prof_phase].n_graphs++;
+        prof_t_graph0 = inkling_prof_now_ns();
+    }
 
     int prev_backend_id = -1;
 
@@ -2384,8 +2595,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 
-        // ensure the previous split's async work has completed before we start
-        // this split, the allocator may have reused buffer regions across splits
+        uint64_t prof_t0 = prof ? inkling_prof_now_ns() : 0;
+
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
@@ -2394,8 +2605,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
-        // copy the input tensors to the split backend
-        // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         bool host_read_pending = false;
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
@@ -2403,12 +2612,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input_id);
             }
         }
-        // the host data of async copies can be overwritten by later splits or by the user after this function returns
         if (host_read_pending) {
             ggml_backend_synchronize(split_backend);
         }
-        // after the copies above, which may read host memory reused by the copies of the next split
-        // before the weights, whose copy callback may queue large uploads
         ggml_backend_sched_prefetch_inputs(sched, split_id);
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id].tensor;
@@ -2417,22 +2623,26 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        uint64_t prof_t1 = 0;
+        if (prof) {
+            ggml_backend_synchronize(split_backend);
+            prof_t1 = inkling_prof_now_ns();
+            g_inkling_prof.sched[prof_phase].t_copy_ns += (prof_t1 - prof_t0);
+        }
+
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
         } else {
-            // similar to ggml_backend_compare_graph_backend
             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
                 struct ggml_tensor * t = split->graph.nodes[j0];
 
-                // check if the user needs data from this node
                 bool need = sched->callback_eval(t, true, sched->callback_eval_user_data);
 
                 int j1 = j0;
 
-                // determine the range [j0, j1] of nodes that can be computed together
                 while (!need && j1 < split->graph.n_nodes - 1) {
                     t = split->graph.nodes[++j1];
                     need = sched->callback_eval(t, true, sched->callback_eval_user_data);
@@ -2445,7 +2655,6 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                     return ec;
                 }
 
-                // TODO: pass backend to the callback, then the user can decide if they want to synchronize
                 ggml_backend_synchronize(split_backend);
 
                 if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
@@ -2456,12 +2665,28 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
-        // record the event of this split
+        if (prof) {
+            ggml_backend_synchronize(split_backend);
+            const uint64_t prof_t2 = inkling_prof_now_ns();
+            const bool is_cpu = ggml_backend_dev_type(ggml_backend_get_device(split_backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+            if (is_cpu) {
+                g_inkling_prof.sched[prof_phase].n_cpu_splits++;
+                g_inkling_prof.sched[prof_phase].t_cpu_ns += (prof_t2 - prof_t1);
+            } else {
+                g_inkling_prof.sched[prof_phase].n_gpu_splits++;
+                g_inkling_prof.sched[prof_phase].t_gpu_ns += (prof_t2 - prof_t1);
+            }
+        }
+
         if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (prof) {
+        g_inkling_prof.sched[prof_phase].t_total_ns += (inkling_prof_now_ns() - prof_t_graph0);
     }
 
     return GGML_STATUS_SUCCESS;

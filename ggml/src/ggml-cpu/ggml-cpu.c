@@ -16,6 +16,7 @@
 #include "common.h"
 #include "tiled/tiled.h"
 #include "moe-ram-cache.h"
+#include "inkling-prof.h"
 #if defined(__x86_64__) || defined(_M_X64)
 #include "arch/x86/nvfp4_avx512.h"
 #include "arch/x86/q8_0_avx512.h"
@@ -3498,11 +3499,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
 #endif
 
+    const bool prof_on = inkling_prof_enabled();
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
         if (ggml_op_is_empty(node->op)) {
-            // skip NOPs
             continue;
         }
 
@@ -3510,8 +3511,8 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
-        // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
-        // Try fused ops, fall back to normal compute
+        const uint64_t prof_t0 = (prof_on && state->ith == 0) ? inkling_prof_now_ns() : 0;
+
         const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
         if (n_fused > 0) {
             node_n += n_fused;
@@ -3527,6 +3528,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if (node_n + 1 < cgraph->n_nodes) {
             ggml_barrier(state->threadpool);
+        } else if (prof_on) {
+            ggml_barrier(state->threadpool);
+        }
+        if (prof_on && state->ith == 0) {
+            inkling_prof_record_cpu_node(node, inkling_prof_now_ns() - prof_t0);
         }
     }
 

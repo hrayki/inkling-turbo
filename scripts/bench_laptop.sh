@@ -64,30 +64,32 @@ CTX="${CTX:-4096}"
 SKIP_BASELINE="${SKIP_BASELINE:-0}"
 SKIP_CPU="${SKIP_CPU:-0}"
 SKIP_NO_DRAFT="${SKIP_NO_DRAFT:-0}"
+SKIP_PROFILE="${SKIP_PROFILE:-0}"
 
 LOG_FILE="$ROOT/bench_last.log"
 : > "$LOG_FILE"
 
-# MX450 usable VRAM = 1,641 MiB (after NVIDIA driver/GSP reserve).
-#   - OT_MX450_NO_DRAFT:   blk.0..19 + output.weight (1,156 MiB) + Q8_0 KV (181) + compute (11) = 1,348 MiB (245 MiB free)
 OT_MX450_NO_DRAFT=(
     -ngl 99 -cmoe
     -ot "token_embd\.=CPU,blk\.(20|21|22|23)\.attn_.*=CPU"
 )
 
-#   - OT_MX450_DREAM:      3x looped core blk.6..17 + output.weight (936 MiB) + FULL DSpark (469 MiB) + Q4_0 KV (~100 MiB) + compute (11) = ~1,516 MiB
-#                          Uses GGML_CUDA_DISABLE_GRAPHS=1 (saves ~130 MiB CUDA graph VRAM) so BOTH output.weight AND full DSpark run on MX450!
-OT_MX450_DREAM=(
+OT_MX450_ALL24_DRAFT=(
     -ngl 99 -cmoe
-    -ot "token_embd\.=CPU,blk\.([0-5]|1[89]|2[0-3])\.attn_.*=CPU"
-    -ctk q4_0 -ctv q4_0
+    -ot "token_embd\.=CPU,^output\.weight=CPU"
+    -ctk q8_0 -ctv q8_0
 )
 
-#   - OT_MX450_FULL_DRAFT: blk.0..21 (22/24 attn!) + FULL DSpark (469 MiB) + Q8_0 KV (192) + CUDA Graphs; ^output.weight on CPU w/ our AVX-512 VNNI Q8_0 GEMM!
-OT_MX450_FULL_DRAFT=(
+OT_MX450_DREAM_Q8=(
     -ngl 99 -cmoe
-    -ot "token_embd\.=CPU,^output\.weight=CPU,blk\.(22|23)\.attn_.*=CPU"
+    -ot "token_embd\.=CPU,blk\.([0-5]|1[5-9]|2[0-3])\.attn_.*=CPU"
     -ctk q8_0 -ctv q8_0
+)
+
+DRAFT_MX450_ARGS=(
+    -md "$DRAFT" --spec-type draft-dspark -ngld 99
+    -otd "markov_w1\.weight=CPU"
+    -ctkd q8_0 -ctvd q8_0
 )
 
 run_case() {
@@ -130,19 +132,19 @@ if (( HAS_CUDA == 1 )); then
     fi
 
     if [[ -f "$DRAFT" ]]; then
-        # 4a. DREAM FIT: 3x looped core + output.weight + FULL DSpark ALL on MX450 (Q4_0 KV + no CUDA graphs)
-        for NMAX in 2 3; do
-            GGML_CUDA_DISABLE_GRAPHS=1 run_case "4a. MX450 DREAM (3x core + output + FULL DSpark, Q4_0 KV, n_max=$NMAX)" \
-                "${OT_MX450_DREAM[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
-                -md "$DRAFT" --spec-type draft-dspark --spec-draft-n-max "$NMAX" -ngld 99
-        done
+        run_case "4b. MX450 ALL-24 attn + DSpark (-otd markov_w1=CPU) + Q8_0 KV, n_max=2" \
+            "${OT_MX450_ALL24_DRAFT[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
+            "${DRAFT_MX450_ARGS[@]}" --spec-draft-n-max 2
 
-        # 4b. Q8_0 KV + CUDA Graphs: blk.0..21 + FULL DSpark on MX450, ^output.weight on CPU w/ AVX-512 VNNI Q8_0 GEMM!
-        for NMAX in 2 3; do
-            run_case "4b. MX450 (blk.0..21 + FULL DSpark, Q8_0 KV + AVX-512 Q8_0 LM head, n_max=$NMAX)" \
-                "${OT_MX450_FULL_DRAFT[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
-                -md "$DRAFT" --spec-type draft-dspark --spec-draft-n-max "$NMAX" -ngld 99
-        done
+        run_case "4c. MX450 DREAM-Q8 (blk.6..14 + output.weight + DSpark -otd markov_w1=CPU, Q8_0 KV, -ub 16, n_max=2)" \
+            "${OT_MX450_DREAM_Q8[@]}" -ub 16 --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
+            "${DRAFT_MX450_ARGS[@]}" --spec-draft-n-max 2
+
+        if (( SKIP_PROFILE == 0 )); then
+            INKLING_PROFILE=1 run_case "4p. PROFILE ONLY (do not compare tok/s): 4b phase/op breakdown" \
+                "${OT_MX450_ALL24_DRAFT[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
+                "${DRAFT_MX450_ARGS[@]}" --spec-draft-n-max 2
+        fi
     fi
 else
     if [[ -f "$DRAFT" ]]; then
@@ -158,4 +160,4 @@ echo ""
 echo "================================================================"
 echo "SUMMARY SCOREBOARD (full log: $LOG_FILE)"
 echo "================================================================"
-grep -E "^CASE:|CUDA0 model buffer|CUDA0 \(MX450\)|cpu_moe_cache:|cpu_moe_cache stats:|Prompt:|Generation:|eval time|draft|accept|CUDA error|cudaMalloc failed" "$LOG_FILE" || true
+grep -E "^CASE:|CUDA0 model buffer|CUDA0 \(MX450\)|cpu_moe_cache:|cpu_moe_cache stats:|cpu_moe_cache decode:|Prompt:|Generation:|eval time|draft|accept|CUDA error|cudaMalloc failed|=== INKLING_PROFILE|SCHED |CPU |  op |=== END INKLING" "$LOG_FILE" || true

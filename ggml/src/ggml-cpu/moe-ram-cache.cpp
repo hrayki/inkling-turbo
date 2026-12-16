@@ -1,6 +1,7 @@
 #include "moe-ram-cache.h"
 
 #include "ggml-impl.h"
+#include "inkling-prof.h"
 
 #include <algorithm>
 #include <atomic>
@@ -253,6 +254,7 @@ struct io_req_meta {
     size_t   valid_end    = 0;
     size_t   align        = kMinAlign;
     bool     active       = false;
+    bool     is_decode    = false;
 };
 
 struct pool_layer {
@@ -303,25 +305,31 @@ struct cache_pool {
     // Fallback sync queue when io_uring is unavailable
     std::vector<int32_t> sync_pending_reqs;
 
-    // Active MUL_MAT_ID operation state
     std::mutex              op_mutex;
-    bool                    active_valid = false;
-    ggml_cpu_moe_plan       active_plan  = {};
+    bool                    active_valid     = false;
+    bool                    active_is_decode = false;
+    ggml_cpu_moe_plan       active_plan      = {};
     std::vector<int32_t>    pinned_slots_list;
 
-    // Producer-consumer wakeup between thread 0 (I/O reaper) and worker threads 1..nth-1
     std::mutex              cv_mutex;
     std::condition_variable cv_ready;
     std::atomic<int32_t>    n_ready{0};
 
-    // Telemetry
-    uint64_t stat_hits           = 0;
-    uint64_t stat_misses         = 0;
-    uint64_t stat_loop_hits      = 0;
-    uint64_t stat_loop_misses    = 0;
-    uint64_t stat_paired_hits    = 0;
-    uint64_t stat_direct_bytes   = 0;
-    uint64_t stat_io_wait_ns     = 0;
+    uint64_t stat_hits             = 0;
+    uint64_t stat_misses           = 0;
+    uint64_t stat_loop_hits        = 0;
+    uint64_t stat_loop_misses      = 0;
+    uint64_t stat_paired_hits      = 0;
+    uint64_t stat_direct_bytes     = 0;
+    uint64_t stat_io_wait_ns       = 0;
+    uint64_t stat_dec_calls        = 0;
+    uint64_t stat_dec_active_exps  = 0;
+    uint64_t stat_dec_hits         = 0;
+    uint64_t stat_dec_misses       = 0;
+    uint64_t stat_dec_loop_hits    = 0;
+    uint64_t stat_dec_loop_misses  = 0;
+    uint64_t stat_dec_direct_bytes = 0;
+    uint64_t stat_dec_io_wait_ns   = 0;
 
     uint8_t * slot_buf(int32_t s, int32_t t) const {
         return slab + (size_t) s * slot_stride + sub_offset[t];
@@ -411,6 +419,9 @@ struct cpu_moe_cache_impl {
             }
         }
         pool.stat_direct_bytes += r.aligned_len;
+        if (r.is_decode) {
+            pool.stat_dec_direct_bytes += r.aligned_len;
+        }
         pool.inflight_mask[r.slot] &= (uint8_t) ~(1u << r.t_idx);
         pool.ready_mask[r.slot]    |= (uint8_t) (1u << r.t_idx);
         r.active = false;
@@ -450,7 +461,11 @@ struct cpu_moe_cache_impl {
                 do {
                     ret = io_uring_wait_cqe(&pool.ring, &cqe);
                 } while (ret == -EINTR);
-                pool.stat_io_wait_ns += now_ns() - t0;
+                const uint64_t dt = now_ns() - t0;
+                pool.stat_io_wait_ns += dt;
+                if (pool.active_is_decode) {
+                    pool.stat_dec_io_wait_ns += dt;
+                }
                 if (ret < 0 || cqe == nullptr) {
                     return false;
                 }
@@ -472,7 +487,11 @@ struct cpu_moe_cache_impl {
             out_slot = r.slot;
             out_tidx = r.t_idx;
             const bool ok = pread_full(r.fd, r.dst_buf, r.aligned_len, r.valid_end, r.aligned_offs, r.align);
-            pool.stat_io_wait_ns += now_ns() - t0;
+            const uint64_t dt = now_ns() - t0;
+            pool.stat_io_wait_ns += dt;
+            if (pool.active_is_decode) {
+                pool.stat_dec_io_wait_ns += dt;
+            }
             finish_req(pool, req_id, ok ? (ssize_t) r.valid_end : -1);
             return true;
         }
@@ -525,6 +544,7 @@ struct cpu_moe_cache_impl {
         r.valid_end    = valid_end;
         r.align        = bf.align;
         r.active       = true;
+        r.is_decode    = pool.active_is_decode;
 
         pool.inflight_mask[s] |= (uint8_t) (1u << t_idx);
         pool.n_inflight_reqs++;
@@ -847,16 +867,25 @@ void ggml_cpu_moe_cache_destroy(void * handle) {
     }
 
     uint64_t hits = 0, misses = 0, lhits = 0, lmisses = 0, paired = 0, dbytes = 0, wait_ns = 0;
+    uint64_t d_calls = 0, d_active = 0, d_hits = 0, d_misses = 0, d_lhits = 0, d_lmisses = 0, d_dbytes = 0, d_wait_ns = 0;
     for (auto & p : cache->pools) {
         std::lock_guard<std::mutex> lk(p->op_mutex);
         cache->drain_all(*p);
-        hits    += p->stat_hits;
-        misses  += p->stat_misses;
-        lhits   += p->stat_loop_hits;
-        lmisses += p->stat_loop_misses;
-        paired  += p->stat_paired_hits;
-        dbytes  += p->stat_direct_bytes;
-        wait_ns += p->stat_io_wait_ns;
+        hits      += p->stat_hits;
+        misses    += p->stat_misses;
+        lhits     += p->stat_loop_hits;
+        lmisses   += p->stat_loop_misses;
+        paired    += p->stat_paired_hits;
+        dbytes    += p->stat_direct_bytes;
+        wait_ns   += p->stat_io_wait_ns;
+        d_calls   += p->stat_dec_calls;
+        d_active  += p->stat_dec_active_exps;
+        d_hits    += p->stat_dec_hits;
+        d_misses  += p->stat_dec_misses;
+        d_lhits   += p->stat_dec_loop_hits;
+        d_lmisses += p->stat_dec_loop_misses;
+        d_dbytes  += p->stat_dec_direct_bytes;
+        d_wait_ns += p->stat_dec_io_wait_ns;
     }
     if (hits + misses > 0) {
         const double total_hr = 100.0 * (double) hits / (double) (hits + misses);
@@ -867,6 +896,17 @@ void ggml_cpu_moe_cache_destroy(void * handle) {
             (unsigned long long) paired, dbytes / 1e9, wait_s,
             wait_s > 1e-6 ? (dbytes / 1e9 / wait_s) : 0.0);
     }
+    if (d_hits + d_misses > 0) {
+        const double dec_hr   = 100.0 * (double) d_hits / (double) (d_hits + d_misses);
+        const double dec_lhr  = (d_lhits + d_lmisses > 0) ? (100.0 * (double) d_lhits / (double) (d_lhits + d_lmisses)) : 0.0;
+        const double dec_ws   = (double) d_wait_ns * 1e-9;
+        const double avg_exps = d_calls > 0 ? (double) d_active / (double) d_calls : 0.0;
+        GGML_LOG_INFO("cpu_moe_cache decode: calls=%llu avg_exps=%.1f hits=%llu misses=%llu (hit_rate=%.1f%%, looped_core=%.1f%%), O_DIRECT=%.2f GB, wait=%.2fs (eff=%.2f GB/s)\n",
+            (unsigned long long) d_calls, avg_exps, (unsigned long long) d_hits, (unsigned long long) d_misses,
+            dec_hr, dec_lhr, d_dbytes / 1e9, dec_ws,
+            dec_ws > 1e-6 ? (d_dbytes / 1e9 / dec_ws) : 0.0);
+    }
+    inkling_prof_dump();
 
     delete cache;
 }
@@ -884,18 +924,26 @@ ggml_cpu_moe_plan * ggml_cpu_moe_cache_begin(
 
     pool.op_mutex.lock();
 
-    // Collect active experts
     int32_t active[GGML_CPU_MOE_MAX_ACTIVE];
     int32_t n_active = 0;
+    int64_t total_rows = 0;
     for (int32_t e = 0; e < n_experts && e < GGML_CPU_MOE_MAX_ACTIVE; ++e) {
         if (matrix_row_counts[e] > 0) {
             active[n_active++] = e;
+            total_rows += matrix_row_counts[e];
         }
     }
     if (n_active == 0 || n_active > pool.n_slots) {
         pool.active_valid = false;
         pool.op_mutex.unlock();
         return nullptr;
+    }
+
+    const bool is_decode = (total_rows <= 64);
+    pool.active_is_decode = is_decode;
+    if (is_decode && b.tensor_idx == 0) {
+        pool.stat_dec_calls++;
+        pool.stat_dec_active_exps += (uint64_t) n_active;
     }
 
     // Reap any paired prefetches that already finished during preceding ops
@@ -949,8 +997,11 @@ ggml_cpu_moe_plan * ggml_cpu_moe_cache_begin(
                 pool.stat_hits++;
                 if (is_looped) { pool.stat_loop_hits++; }
                 if (t_idx > 0) { pool.stat_paired_hits++; }
+                if (is_decode) {
+                    pool.stat_dec_hits++;
+                    if (is_looped) { pool.stat_dec_loop_hits++; }
+                }
             } else {
-                // Already in flight (paired prefetch from gate_up!) or un-queued sub-tensor
                 if (!(pool.inflight_mask[s] & (1u << t_idx))) {
                     cache.queue_read(pool, l_idx, e, s, t_idx, queued_sqes);
                 }
@@ -960,8 +1011,12 @@ ggml_cpu_moe_plan * ggml_cpu_moe_cache_begin(
                 if (t_idx == 0) {
                     pool.stat_misses++;
                     if (is_looped) { pool.stat_loop_misses++; }
+                    if (is_decode) {
+                        pool.stat_dec_misses++;
+                        if (is_looped) { pool.stat_dec_loop_misses++; }
+                    }
                 } else {
-                    pool.stat_paired_hits++; // already in flight from paired prefetch
+                    pool.stat_paired_hits++;
                 }
             }
         } else {
@@ -1007,6 +1062,10 @@ ggml_cpu_moe_plan * ggml_cpu_moe_cache_begin(
             plan.n_misses++;
             pool.stat_misses++;
             if (is_looped) { pool.stat_loop_misses++; }
+            if (is_decode) {
+                pool.stat_dec_misses++;
+                if (is_looped) { pool.stat_dec_loop_misses++; }
+            }
         }
     }
 
