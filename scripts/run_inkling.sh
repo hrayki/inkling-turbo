@@ -21,11 +21,6 @@ fi
 PHYS_CPUS=$(lscpu -p=CPU,CORE | awk -F, '!/^#/ && !seen[$2]++ {cpus = (cpus ? cpus "," : "") $1} END {print cpus}')
 N_PHYS=$(echo "$PHYS_CPUS" | awk -F, '{print NF}')
 
-AVAIL_MIB=$(awk '/MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo)
-CACHE_MIB=$(( AVAIL_MIB - 3072 ))
-(( CACHE_MIB < 2048 )) && CACHE_MIB=2048
-(( CACHE_MIB > 11000 )) && CACHE_MIB=11000
-
 BIN="$BUILD_DIR/bin/llama-cli"
 [[ "$MODE" == "server" ]] && BIN="$BUILD_DIR/bin/llama-server"
 
@@ -33,6 +28,16 @@ HAS_CUDA=0
 if ldd "$BIN" 2>/dev/null | grep -qi "cudart\|ggml-cuda"; then
     HAS_CUDA=1
 fi
+
+AVAIL_MIB=$(awk '/MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo)
+if (( HAS_CUDA == 1 )); then
+    RESERVE_MIB=3584
+else
+    RESERVE_MIB=5120
+fi
+CACHE_MIB="${CACHE_MIB:-$(( AVAIL_MIB - RESERVE_MIB ))}"
+(( CACHE_MIB < 2048 )) && CACHE_MIB=2048
+(( CACHE_MIB > 10500 )) && CACHE_MIB=10500
 
 GPU_ARGS=(-ngl 0)
 DRAFT_NGL=(-ngld 0)

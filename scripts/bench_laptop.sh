@@ -4,8 +4,13 @@ set -euo pipefail
 # Head-to-head benchmark suite for Inkling 2 Mini UD-Q4_K_M + DSpark on HP Pavilion 14-dv0xxx
 # Automatically pins 4 threads to the 4 physical cores and compares:
 #   1. Stock-equivalent baseline (--cpu-moe-cache-mib 0, raw mmap)
-#   2. + CPU-RAM ClassLRU + io_uring O_DIRECT cache (--cpu-moe-cache-mib <auto>)
+#   2. + CPU-RAM ClassLRU + io_uring O_DIRECT cache
 #   3. + DSpark speculative decoding (n_max = 3, 5) [CPU-only or + MX450 2 GiB VRAM backbone offload]
+#
+# Env overrides:
+#   SKIP_BASELINE=1   skip Case 1 raw mmap
+#   N_PRED=96         tokens to generate per case
+#   CACHE_MIB=...     override RAM cache budget manually
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build-laptop}"
@@ -30,22 +35,39 @@ if ldd "$BUILD_DIR/bin/llama-cli" 2>/dev/null | grep -qi "cudart\|ggml-cuda"; th
 fi
 echo ">>> CUDA MX450 enabled: $HAS_CUDA"
 
-# Auto-compute safe RAM cache MiB leaving 3 GiB headroom for OS/Hyprland/KV
+# Compute safe RAM cache MiB accounting for hot non-expert weights in RAM + KV/compute + systemd-oomd headroom:
+#   - CPU-only: 1.88 GB backbone stays hot in RAM (+ 0.8 GB DSpark/KV when drafting) -> reserve 4.25 GiB / 5.0 GiB
+#   - MX450:    1.93 GB backbone+DSpark+KV offloaded to VRAM -> reserve 3.5 GiB
 AVAIL_MIB=$(awk '/MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo)
-CACHE_MIB="${CACHE_MIB:-$(( AVAIL_MIB - 3072 ))}"
-if (( CACHE_MIB < 2048 )); then CACHE_MIB=2048; fi
-if (( CACHE_MIB > 11000 )); then CACHE_MIB=11000; fi
-echo ">>> MemAvailable: ${AVAIL_MIB} MiB -> using --cpu-moe-cache-mib ${CACHE_MIB}"
-if (( CACHE_MIB < 7500 )); then
-    echo ">>> NOTE: Looped core is 6.88 GB (~7500 MiB cache needed to pin 100%). Closing heavy apps/tabs will boost tok/s."
+if (( HAS_CUDA == 1 )); then
+    RESERVE_BASE=3584
+    RESERVE_DSPARK=3584
+else
+    RESERVE_BASE=4352
+    RESERVE_DSPARK=5120
+fi
+
+clamp_cache() {
+    local v="$1"
+    (( v < 2048 )) && v=2048
+    (( v > 10500 )) && v=10500
+    echo "$v"
+}
+
+CACHE_MIB="${CACHE_MIB:-$(clamp_cache $(( AVAIL_MIB - RESERVE_BASE )))}"
+CACHE_MIB_DSPARK="${CACHE_MIB_DSPARK:-$(clamp_cache $(( AVAIL_MIB - RESERVE_DSPARK )))}"
+echo ">>> MemAvailable: ${AVAIL_MIB} MiB -> cache=${CACHE_MIB} MiB (base), ${CACHE_MIB_DSPARK} MiB (with DSpark)"
+if (( CACHE_MIB_DSPARK < 7400 )); then
+    echo ">>> NOTE: Looped core is 6.88 GB (~7400 MiB cache needed to pin 100%). Closing heavy apps/tabs will boost tok/s."
 fi
 
 PROMPT="Write a fast, clean C++20 lock-free ring buffer (SPSC) with cache-line padding and explain memory ordering choices concisely."
 N_PRED="${N_PRED:-96}"
 CTX="${CTX:-4096}"
+SKIP_BASELINE="${SKIP_BASELINE:-0}"
 
-LOG_FILE=$(mktemp /tmp/inkling_bench_XXXXXX.log)
-trap 'rm -f "$LOG_FILE"' EXIT
+LOG_FILE="$ROOT/bench_last.log"
+: > "$LOG_FILE"
 
 # Tensor overrides for 2.0 GiB MX450 VRAM fit:
 #   - -cmoe: ALL routed experts + their NVFP4 .scale tensors -> CPU (served by our ClassLRU + io_uring RAM cache!)
@@ -83,9 +105,11 @@ run_case() {
         "$@" 2>&1 | tee -a "$LOG_FILE" | grep --line-buffered -vE "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ [IDTW] (llama_model_loader|print_info|llama_kv_cache|llama_context|srv |slot |common_init|main:|build:|system_info|sched_reserve|graph_reserve)" || true
 }
 
-# 1. CPU-only baseline (stock mmap, AVX-512 VNNI active)
-run_case "1. CPU-only + raw mmap (no RAM cache, AVX-512 VNNI on)" \
-    -ngl 0 --cpu-moe-cache-mib 0
+if (( SKIP_BASELINE == 0 )); then
+    # 1. CPU-only baseline (stock mmap, AVX-512 VNNI active)
+    run_case "1. CPU-only + raw mmap (no RAM cache, AVX-512 VNNI on)" \
+        -ngl 0 --cpu-moe-cache-mib 0
+fi
 
 # 2. CPU-only + ClassLRU + io_uring O_DIRECT RAM cache
 run_case "2. CPU-only + ClassLRU io_uring O_DIRECT cache (${CACHE_MIB} MiB)" \
@@ -93,21 +117,21 @@ run_case "2. CPU-only + ClassLRU io_uring O_DIRECT cache (${CACHE_MIB} MiB)" \
 
 if (( HAS_CUDA == 1 )); then
     # 3. MX450 2GB VRAM backbone + ClassLRU io_uring RAM cache (no DSpark)
-    run_case "3. MX450 backbone + ClassLRU io_uring RAM cache (no DSpark)" \
+    run_case "3. MX450 backbone + ClassLRU io_uring RAM cache (${CACHE_MIB} MiB, no DSpark)" \
         "${OT_MX450[@]}" --cpu-moe-cache-mib "$CACHE_MIB"
 
     if [[ -f "$DRAFT" ]]; then
         for NMAX in 3 5 7; do
-            run_case "4. FULL STACK: MX450 + io_uring RAM cache + DSpark (n_max=$NMAX)" \
-                "${OT_MX450[@]}" --cpu-moe-cache-mib "$CACHE_MIB" \
+            run_case "4. FULL STACK: MX450 + io_uring RAM cache (${CACHE_MIB_DSPARK} MiB) + DSpark (n_max=$NMAX)" \
+                "${OT_MX450[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
                 -md "$DRAFT" --spec-type draft-dspark --spec-draft-n-max "$NMAX" -ngld 99
         done
     fi
 else
     if [[ -f "$DRAFT" ]]; then
         for NMAX in 3 5; do
-            run_case "3. CPU-only + ClassLRU io_uring RAM cache + DSpark (n_max=$NMAX)" \
-                -ngl 0 --cpu-moe-cache-mib "$CACHE_MIB" \
+            run_case "3. CPU-only + ClassLRU io_uring RAM cache (${CACHE_MIB_DSPARK} MiB) + DSpark (n_max=$NMAX)" \
+                -ngl 0 --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
                 -md "$DRAFT" --spec-type draft-dspark --spec-draft-n-max "$NMAX"
         done
     fi
@@ -115,6 +139,6 @@ fi
 
 echo ""
 echo "================================================================"
-echo "SUMMARY SCOREBOARD"
+echo "SUMMARY SCOREBOARD (full log: $LOG_FILE)"
 echo "================================================================"
-grep -E "^CASE:|cpu_moe_cache:|cpu_moe_cache stats:|Prompt:|Generation:|drafted|accepted" "$LOG_FILE" || true
+grep -E "^CASE:|cpu_moe_cache:|cpu_moe_cache stats:|Prompt:|Generation:|eval time|draft|accept" "$LOG_FILE" || true

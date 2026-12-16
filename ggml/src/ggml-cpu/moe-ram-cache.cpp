@@ -634,7 +634,7 @@ void * ggml_cpu_moe_cache_create(
     }
 
     const size_t mem_avail = query_mem_available_bytes();
-    const size_t oom_headroom = 2560ull * 1024 * 1024; // preserve 2.5 GiB for OS + desktop + KV + systemd-oomd safety
+    const size_t oom_headroom = 3072ull * 1024 * 1024; // preserve 3.0 GiB for OS + desktop + KV + systemd-oomd safety
     if (auto_mode != 0 && budget_bytes == 0) {
         if (mem_avail == 0 || (double) total_expert_bytes <= 0.85 * (double) mem_avail) {
             GGML_LOG_INFO("cpu_moe_cache: auto mode skipped (%.2f GiB experts fit in %.2f GiB MemAvailable)\n",
