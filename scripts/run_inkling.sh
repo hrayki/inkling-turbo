@@ -64,6 +64,7 @@ exec taskset -c "$PHYS_CPUS" "$BIN" \
     -c "${CTX:-4096}" \
     -b 128 -ub 32 \
     -nr \
+    --no-op-offload \
     -ctk q8_0 -ctv q8_0 -fa on \
     -fit off \
     --cpu-moe-cache-mib "$CACHE_MIB" \

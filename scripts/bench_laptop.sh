@@ -83,11 +83,11 @@ OT_MX450_CORE_OUT=(
     -ot "token_embd\.=CPU,blk\.([0-5]|1[89]|2[0-3])\.attn_.*=CPU"
 )
 
-#   - OT_MX450_FULL_DRAFT: blk.0..19 attn + other (~687 MiB) + ALL of DSpark -ngld 99 (469 MiB) + KV (~170) + compute (~110) = ~1,436 MiB (output.weight on CPU)
+#   - OT_MX450_FULL_DRAFT: blk.0..19 attn + other (~687 MiB) + ALL of DSpark -ngld 99 (469 MiB) + KV (~190) + compute (~50) = ~1,396 MiB (LM head ^output.weight on CPU)
 OT_MX450_FULL_DRAFT=(
     -ngl 99
     -cmoe
-    -ot "token_embd\.=CPU,output\.weight=CPU,blk\.(20|21|22|23)\.attn_.*=CPU"
+    -ot "token_embd\.=CPU,^output\.weight=CPU,blk\.(20|21|22|23)\.attn_.*=CPU"
 )
 
 run_case() {
@@ -98,13 +98,15 @@ run_case() {
     echo "CASE: $label" | tee -a "$LOG_FILE"
     echo "================================================================" | tee -a "$LOG_FILE"
 
-    # -b 128 -ub 32 shrinks CUDA0 compute buffer from 650 MiB -> ~110 MiB so backbone + KV + DSpark fit in 1,640 MiB!
+    # --no-op-offload prevents ggml_backend_sched from copying 445+182 MiB CPU MoE experts into CUDA0 compute buffer!
+    # Drops CUDA0 compute buffer from 630 MiB -> ~50 MiB so backbone + KV + DSpark fit cleanly inside 1,641 MiB!
     taskset -c "$PHYS_CPUS" "$BUILD_DIR/bin/llama-cli" \
         -m "$MODEL" \
         -t "$N_PHYS" -tb "$N_PHYS" \
         -c "$CTX" -n "$N_PRED" \
         -b 128 -ub 32 \
         -nr \
+        --no-op-offload \
         -ctk q8_0 -ctv q8_0 -fa on \
         -fit off --no-warmup \
         --temp 0.0 --seed 42 \
