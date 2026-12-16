@@ -53,7 +53,7 @@ fi
 
 DRAFT_ARGS=()
 if [[ -f "$DRAFT" ]]; then
-    DRAFT_ARGS=(-md "$DRAFT" --spec-type draft-dspark --spec-draft-n-max 5 "${DRAFT_NGL[@]}")
+    DRAFT_ARGS=(-md "$DRAFT" --spec-type draft-dspark --spec-draft-n-max 3 "${DRAFT_NGL[@]}")
 fi
 
 EXTRA_ARGS=(--jinja --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0)

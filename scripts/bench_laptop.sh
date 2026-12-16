@@ -121,7 +121,7 @@ if (( HAS_CUDA == 1 )); then
         "${OT_MX450[@]}" --cpu-moe-cache-mib "$CACHE_MIB"
 
     if [[ -f "$DRAFT" ]]; then
-        for NMAX in 3 5 7; do
+        for NMAX in 2 3 4; do
             run_case "4. FULL STACK: MX450 + io_uring RAM cache (${CACHE_MIB_DSPARK} MiB) + DSpark (n_max=$NMAX)" \
                 "${OT_MX450[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
                 -md "$DRAFT" --spec-type draft-dspark --spec-draft-n-max "$NMAX" -ngld 99
