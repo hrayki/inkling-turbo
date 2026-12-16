@@ -394,6 +394,60 @@ int main() {
         unlink(tmpl); return 1;
     }
 
+    // -------------------------------------------------------------------------
+    // TEST 3: AVX-512 VNNI Q8_0 x Q8_0 MUL_MAT (LM head) + MUL_MAT_ID (blk.20..23 down_exps)
+    //         vs ggml reference (use_ref=true -> stock AVX2) across K = 1, 2, 3, 4, 6, 8, 12 + tail rows!
+    // -------------------------------------------------------------------------
+    {
+        const int64_t q8_in = 640, q8_out = 643; // intentionally non-multiple-of-4 tail rows!
+        const size_t w_bytes = ggml_row_size(GGML_TYPE_Q8_0, q8_in) * q8_out;
+        uint8_t * w_q8 = (uint8_t *) aligned_alloc(64, (w_bytes + 63) & ~63ULL);
+        fill_random_quantized(w_q8, GGML_TYPE_Q8_0, q8_in, q8_out, 7777);
+
+        auto run_mm_q8 = [&](const float * x_in, int64_t nt, bool use_ref) {
+            ggml_backend_cpu_set_n_threads(backend, 4);
+            ggml_backend_cpu_set_use_ref(backend, use_ref);
+            struct ggml_init_params ip = { 32 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * W = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, q8_in, q8_out);
+            ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  q8_in, nt);
+            ggml_tensor * Y = ggml_mul_mat(ctx, W, X);
+            ggml_backend_buffer_t wb = ggml_backend_cpu_buffer_from_ptr(w_q8, ggml_nbytes(W));
+            W->buffer = wb; W->data = w_q8;
+            ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            memcpy(X->data, x_in, ggml_nbytes(X));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, Y);
+            ggml_backend_graph_compute(backend, gf);
+            std::vector<float> out(ggml_nelements(Y));
+            memcpy(out.data(), Y->data, ggml_nbytes(Y));
+            ggml_backend_buffer_free(b);
+            ggml_backend_buffer_free(wb);
+            ggml_free(ctx);
+            return out;
+        };
+
+        const int q8_ks[] = { 1, 2, 3, 4, 6, 8, 12 };
+        for (int nt : q8_ks) {
+            std::vector<float> x_in(q8_in * nt);
+            for (size_t i = 0; i < x_in.size(); ++i) x_in[i] = sinf((float)(i + 5) * 0.17f);
+            auto ref = run_mm_q8(x_in.data(), nt, true);
+            auto got = run_mm_q8(x_in.data(), nt, false);
+            double max_abs = 0.0, max_val = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                max_abs = std::max(max_abs, (double) fabsf(got[i] - ref[i]));
+                max_val = std::max(max_val, (double) fabsf(ref[i]));
+            }
+            printf("[TEST 3]  Q8_0 AVX-512 VNNI MUL_MAT (ne01=643, K=%2d) vs AVX2 ref: max_abs=%.2e norm_err=%.2e\n",
+                   nt, max_abs, max_abs / (max_val + 1e-9));
+            if (max_abs / (max_val + 1e-9) > 2e-6) {
+                fprintf(stderr, "FAIL: Q8_0 AVX-512 VNNI mismatch at K=%d!\n", nt);
+                free(w_q8); unlink(tmpl); return 1;
+            }
+        }
+        free(w_q8);
+    }
+
     munmap(mapped, file_size);
     close(fd);
     unlink(tmpl);

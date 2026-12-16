@@ -18,6 +18,7 @@
 #include "moe-ram-cache.h"
 #if defined(__x86_64__) || defined(_M_X64)
 #include "arch/x86/nvfp4_avx512.h"
+#include "arch/x86/q8_0_avx512.h"
 #endif
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
@@ -1498,6 +1499,36 @@ UseGgmlGemm1:;
 
     ggml_barrier(params->threadpool);
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    if (!params->use_ref && src0->type == GGML_TYPE_Q8_0 && dst->type == GGML_TYPE_F32 &&
+            ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 && ne11 <= 16 &&
+            (ne00 % 64) == 0 && (ne00 / 64) <= GGML_Q8_0_MAX_NP) {
+        const int64_t ir0_start = (ne01 * ith) / nth;
+        const int64_t ir0_end   = (ne01 * (ith + 1)) / nth;
+        if (ir0_start < ir0_end) {
+            const int np = (int) (ne00 / 64);
+            const void * wdata_q8 = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+            const size_t row_size_q8 = ggml_row_size(vec_dot_type, ne10);
+            const size_t col_stride_q8 = (src1_cont || src1->type != vec_dot_type) ? row_size_q8 : nb11;
+            static _Thread_local ggml_q8_0_packed_y_t py_q8;
+            for (int64_t ir1_off = 0; ir1_off < ne11; ir1_off += GGML_Q8_0_MAX_K) {
+                const int K = (int) MIN((int64_t) GGML_Q8_0_MAX_K, ne11 - ir1_off);
+                const block_q8_0 * y_ptrs[GGML_Q8_0_MAX_K];
+                float * dst_ptrs[GGML_Q8_0_MAX_K];
+                for (int k = 0; k < K; ++k) {
+                    const int64_t i11 = ir1_off + k;
+                    y_ptrs[k]   = (const block_q8_0 *) ((const char *) wdata_q8 + i11 * col_stride_q8);
+                    dst_ptrs[k] = (float *) ((char *) dst->data + i11 * nb1);
+                }
+                ggml_q8_0_pack_y_strip_avx512(&py_q8, y_ptrs, K, np);
+                ggml_q8_0_gemm_strip_avx512((const char *) src0->data, nb01, ir0_start, ir0_end, np, &py_q8, dst_ptrs, K);
+            }
+        }
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+#endif
+
 #if GGML_USE_LLAMAFILE
     if (!params->use_ref && src1->type != vec_dot_type) {
         const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
@@ -1788,6 +1819,35 @@ static void ggml_compute_forward_mul_mat_id_one_expert(
                 }
                 ggml_nvfp4_pack_y_strip_avx512(&py, y_ptrs, K, nb);
                 ggml_nvfp4_gemm_strip_avx512(src0_cur, nb01, ir0_start, ir0_end, nb, &py, dst_ptrs, K, expert_scale);
+            }
+        }
+        return;
+    }
+    if (!params->use_ref && src0->type == GGML_TYPE_Q8_0 && dst->type == GGML_TYPE_F32 &&
+            (ne00 % 64) == 0 && (ne00 / 64) <= GGML_Q8_0_MAX_NP) {
+        const int64_t ir0_start = (ne01 * ith) / nth;
+        const int64_t ir0_end   = (ne01 * (ith + 1)) / nth;
+        if (ir0_start < ir0_end) {
+            const int np = (int) (ne00 / 64);
+            static _Thread_local ggml_q8_0_packed_y_t py_q8;
+            const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
+            for (int64_t ir1_off = 0; ir1_off < cne1; ir1_off += GGML_Q8_0_MAX_K) {
+                const int K = (int) MIN((int64_t) GGML_Q8_0_MAX_K, cne1 - ir1_off);
+                const block_q8_0 * y_ptrs[GGML_Q8_0_MAX_K];
+                float * dst_ptrs[GGML_Q8_0_MAX_K];
+                for (int k = 0; k < K; ++k) {
+                    const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1_off + k);
+                    const int64_t i11 = rm.i1 % ne11;
+                    const int64_t i12 = rm.i2;
+                    const char * src1_col = (const char *) wdata +
+                        (src1_cont || src1->type != vec_dot_type
+                        ? (i11 + i12 * ne11) * row_size
+                        : (i11 * nb11 + i12 * nb12));
+                    y_ptrs[k]   = (const block_q8_0 *) src1_col;
+                    dst_ptrs[k] = (float *) ((char *) dst->data + (rm.i1 * nb1 + i12 * nb2));
+                }
+                ggml_q8_0_pack_y_strip_avx512(&py_q8, y_ptrs, K, np);
+                ggml_q8_0_gemm_strip_avx512(src0_cur, nb01, ir0_start, ir0_end, np, &py_q8, dst_ptrs, K);
             }
         }
         return;

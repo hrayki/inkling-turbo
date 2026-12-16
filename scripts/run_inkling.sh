@@ -31,7 +31,7 @@ fi
 
 AVAIL_MIB=$(awk '/MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo)
 if (( HAS_CUDA == 1 )); then
-    RESERVE_MIB=3584
+    RESERVE_MIB=2816
 else
     RESERVE_MIB=5120
 fi
@@ -45,14 +45,14 @@ if (( HAS_CUDA == 1 )); then
     GPU_ARGS=(
         -ngl 99
         -cmoe
-        -ot "token_embd\.=CPU,blk\.([0-5]|1[89]|2[0-3])\.attn_.*=CPU"
+        -ot "token_embd\.=CPU,^output\.weight=CPU,blk\.(22|23)\.attn_.*=CPU"
     )
-    DRAFT_NGL=(-ngld 3)
+    DRAFT_NGL=(-ngld 99)
 fi
 
 DRAFT_ARGS=()
 if [[ -f "$DRAFT" ]]; then
-    DRAFT_ARGS=(-md "$DRAFT" --spec-type draft-dspark --spec-draft-n-max 3 "${DRAFT_NGL[@]}")
+    DRAFT_ARGS=(-md "$DRAFT" --spec-type draft-dspark --spec-draft-n-max 2 "${DRAFT_NGL[@]}")
 fi
 
 EXTRA_ARGS=(--jinja --temp 1.0 --top-p 1.0 --top-k 0 --min-p 0.0)
