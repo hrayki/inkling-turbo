@@ -4,10 +4,8 @@ set -euo pipefail
 # Head-to-head benchmark suite for Inkling 2 Mini UD-Q4_K_M + DSpark on HP Pavilion 14-dv0xxx
 # Automatically pins 4 threads to the 4 physical cores and compares:
 #   1. Stock-equivalent baseline (--cpu-moe-cache-mib 0, raw mmap)
-#   2. + CPU-RAM ClassLRU + io_uring O_DIRECT cache (--cpu-moe-cache-mib auto / 9500)
-#   3. + MX450 2 GiB VRAM backbone offload (keeps blk.0..19 attn + output.weight + DSpark on MX450,
-#      only blk.20..23 attn + token_embd + routed experts on CPU/RAM/NVMe!)
-#   4. + DSpark speculative decoding (n_max = 3, 5, 7)
+#   2. + CPU-RAM ClassLRU + io_uring O_DIRECT cache (--cpu-moe-cache-mib <auto>)
+#   3. + DSpark speculative decoding (n_max = 3, 5) [CPU-only or + MX450 2 GiB VRAM backbone offload]
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_DIR="${BUILD_DIR:-$ROOT/build-laptop}"
@@ -34,14 +32,20 @@ echo ">>> CUDA MX450 enabled: $HAS_CUDA"
 
 # Auto-compute safe RAM cache MiB leaving 3 GiB headroom for OS/Hyprland/KV
 AVAIL_MIB=$(awk '/MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo)
-CACHE_MIB=$(( AVAIL_MIB - 3072 ))
+CACHE_MIB="${CACHE_MIB:-$(( AVAIL_MIB - 3072 ))}"
 if (( CACHE_MIB < 2048 )); then CACHE_MIB=2048; fi
 if (( CACHE_MIB > 11000 )); then CACHE_MIB=11000; fi
 echo ">>> MemAvailable: ${AVAIL_MIB} MiB -> using --cpu-moe-cache-mib ${CACHE_MIB}"
+if (( CACHE_MIB < 7500 )); then
+    echo ">>> NOTE: Looped core is 6.88 GB (~7500 MiB cache needed to pin 100%). Closing heavy apps/tabs will boost tok/s."
+fi
 
 PROMPT="Write a fast, clean C++20 lock-free ring buffer (SPSC) with cache-line padding and explain memory ordering choices concisely."
 N_PRED="${N_PRED:-96}"
 CTX="${CTX:-4096}"
+
+LOG_FILE=$(mktemp /tmp/inkling_bench_XXXXXX.log)
+trap 'rm -f "$LOG_FILE"' EXIT
 
 # Tensor overrides for 2.0 GiB MX450 VRAM fit:
 #   - -cmoe: ALL routed experts + their NVFP4 .scale tensors -> CPU (served by our ClassLRU + io_uring RAM cache!)
@@ -53,24 +57,28 @@ OT_MX450=(
     -cmoe
     -ot "token_embd\.=CPU"
     -ot "blk\.(20|21|22|23)\.attn_.*=CPU"
-    -ctk q8_0 -ctv q8_0 -fa on
 )
 
 run_case() {
     local label="$1"
     shift
-    echo ""
-    echo "================================================================"
-    echo "CASE: $label"
-    echo "================================================================"
+    echo "" | tee -a "$LOG_FILE"
+    echo "================================================================" | tee -a "$LOG_FILE"
+    echo "CASE: $label" | tee -a "$LOG_FILE"
+    echo "================================================================" | tee -a "$LOG_FILE"
+
+    # Stream live output: keep all generated tokens + key cache/timing lines, drop verbose GGUF header dump
+    # -fit off skips auto-fit abort on oversized mmap models; -lv 4 enables GGML_LOG_INFO (cpu_moe_cache stats)
     taskset -c "$PHYS_CPUS" "$BUILD_DIR/bin/llama-cli" \
         -m "$MODEL" \
         -t "$N_PHYS" -tb "$N_PHYS" \
         -c "$CTX" -n "$N_PRED" \
+        -ctk q8_0 -ctv q8_0 -fa on \
+        -fit off --no-warmup \
         --temp 0.0 --seed 42 \
-        -st --simple-io --show-timings --perf -lv 3 \
+        -st --simple-io --show-timings --perf -lv 4 \
         -p "$PROMPT" \
-        "$@" 2>&1 | grep -E "cpu_moe_cache|TU117|MX450|Prompt:|Generation:|prompt eval time|eval time|draft|accept|CUDA0 model buffer|CPU model buffer|error|ERROR|failed" || true
+        "$@" 2>&1 | tee -a "$LOG_FILE" | grep --line-buffered -vE "^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+ [IDTW] (llama_model_loader|print_info|llama_kv_cache|llama_context|srv |slot |common_init|main:|build:|system_info|sched_reserve|graph_reserve)" || true
 }
 
 # 1. CPU-only baseline (stock mmap, AVX-512 VNNI active)
@@ -95,8 +103,16 @@ if (( HAS_CUDA == 1 )); then
     fi
 else
     if [[ -f "$DRAFT" ]]; then
-        run_case "3. CPU-only + ClassLRU io_uring RAM cache + DSpark (n_max=5)" \
-            -ngl 0 --cpu-moe-cache-mib "$CACHE_MIB" \
-            -md "$DRAFT" --spec-type draft-dspark --spec-draft-n-max 5 -ngld 0
+        for NMAX in 3 5; do
+            run_case "3. CPU-only + ClassLRU io_uring RAM cache + DSpark (n_max=$NMAX)" \
+                -ngl 0 --cpu-moe-cache-mib "$CACHE_MIB" \
+                -md "$DRAFT" --spec-type draft-dspark --spec-draft-n-max "$NMAX"
+        done
     fi
 fi
+
+echo ""
+echo "================================================================"
+echo "SUMMARY SCOREBOARD"
+echo "================================================================"
+grep -E "^CASE:|cpu_moe_cache:|cpu_moe_cache stats:|Prompt:|Generation:|drafted|accepted" "$LOG_FILE" || true

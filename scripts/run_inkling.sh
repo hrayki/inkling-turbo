@@ -42,7 +42,6 @@ if (( HAS_CUDA == 1 )); then
         -cmoe
         -ot "token_embd\.=CPU"
         -ot "blk\.(20|21|22|23)\.attn_.*=CPU"
-        -ctk q8_0 -ctv q8_0 -fa on
     )
     DRAFT_NGL=(-ngld 99)
 fi
@@ -59,6 +58,8 @@ exec taskset -c "$PHYS_CPUS" "$BIN" \
     -m "$MODEL" \
     -t "$N_PHYS" -tb "$N_PHYS" \
     -c "${CTX:-8192}" \
+    -ctk q8_0 -ctv q8_0 -fa on \
+    -fit off \
     --cpu-moe-cache-mib "$CACHE_MIB" \
     "${GPU_ARGS[@]}" \
     "${DRAFT_ARGS[@]}" \

@@ -1027,5 +1027,7 @@ int llama_server(common_params & params, int argc, char ** argv) {
     opts.resolve_model           = false;
 
     server_role role;
-    return server_run(params, argc, argv, role, opts);
+    const int result = server_run(params, argc, argv, role, opts);
+    common_log_flush(common_log_main());
+    return result;
 }
