@@ -654,7 +654,7 @@ void * ggml_cpu_moe_cache_create(
     }
 
     const size_t mem_avail = query_mem_available_bytes();
-    const size_t oom_headroom = 3072ull * 1024 * 1024; // preserve 3.0 GiB for OS + desktop + KV + systemd-oomd safety
+    const size_t oom_headroom = 2304ull * 1024 * 1024;
     if (auto_mode != 0 && budget_bytes == 0) {
         if (mem_avail == 0 || (double) total_expert_bytes <= 0.85 * (double) mem_avail) {
             GGML_LOG_INFO("cpu_moe_cache: auto mode skipped (%.2f GiB experts fit in %.2f GiB MemAvailable)\n",
@@ -664,8 +664,8 @@ void * ggml_cpu_moe_cache_create(
         budget_bytes = (mem_avail > oom_headroom + 512ull * 1024 * 1024) ? (mem_avail - oom_headroom) : (512ull * 1024 * 1024);
     } else if (mem_avail > oom_headroom + 512ull * 1024 * 1024 && budget_bytes > mem_avail - oom_headroom) {
         const size_t safe_cap = mem_avail - oom_headroom;
-        GGML_LOG_WARN("cpu_moe_cache: clamping requested %.2f GiB budget to %.2f GiB (MemAvailable=%.2f GiB, keeping 2.5 GiB OOM headroom)\n",
-            budget_bytes / 1073741824.0, safe_cap / 1073741824.0, mem_avail / 1073741824.0);
+        GGML_LOG_WARN("cpu_moe_cache: clamping requested %.2f GiB budget to %.2f GiB (MemAvailable=%.2f GiB, keeping %.2f GiB OOM headroom)\n",
+            budget_bytes / 1073741824.0, safe_cap / 1073741824.0, mem_avail / 1073741824.0, oom_headroom / 1073741824.0);
         budget_bytes = safe_cap;
     }
 

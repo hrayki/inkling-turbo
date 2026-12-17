@@ -40,8 +40,8 @@ echo ">>> CUDA MX450 enabled: $HAS_CUDA"
 #   - On CPU-only, 1.88 GiB backbone (+ 0.8 GiB DSpark) lives in RAM -> reserve 4.25 / 5.0 GiB
 AVAIL_MIB=$(awk '/MemAvailable:/ {printf "%d", $2/1024}' /proc/meminfo)
 if (( HAS_CUDA == 1 )); then
-    RESERVE_BASE=2816
-    RESERVE_DSPARK=2816
+    RESERVE_BASE=2304
+    RESERVE_DSPARK=2304
 else
     RESERVE_BASE=4352
     RESERVE_DSPARK=5120
@@ -82,7 +82,7 @@ OT_MX450_ALL24_DRAFT=(
 
 OT_MX450_DREAM_Q8=(
     -ngl 99 -cmoe
-    -ot "token_embd\.=CPU,blk\.([0-5]|1[5-9]|2[0-3])\.attn_.*=CPU"
+    -ot "token_embd\.=CPU,blk\.([0-5]|1[7-9]|2[0-3])\.attn_.*=CPU"
     -ctk q8_0 -ctv q8_0
 )
 
@@ -95,6 +95,7 @@ DRAFT_MX450_ARGS=(
 run_case() {
     local label="$1"
     shift
+    local ub="${UB:-32}"
     echo "" | tee -a "$LOG_FILE"
     echo "================================================================" | tee -a "$LOG_FILE"
     echo "CASE: $label" | tee -a "$LOG_FILE"
@@ -104,7 +105,7 @@ run_case() {
         -m "$MODEL" \
         -t "$N_PHYS" -tb "$N_PHYS" \
         -c "$CTX" -n "$N_PRED" \
-        -b 128 -ub 32 \
+        -b 128 -ub "$ub" \
         -nr \
         --no-op-offload \
         -fa on \
@@ -132,12 +133,8 @@ if (( HAS_CUDA == 1 )); then
     fi
 
     if [[ -f "$DRAFT" ]]; then
-        run_case "4b. MX450 ALL-24 attn + DSpark (-otd markov_w1=CPU) + Q8_0 KV, n_max=2" \
-            "${OT_MX450_ALL24_DRAFT[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
-            "${DRAFT_MX450_ARGS[@]}" --spec-draft-n-max 2
-
-        run_case "4c. MX450 DREAM-Q8 (blk.6..14 + output.weight + DSpark -otd markov_w1=CPU, Q8_0 KV, -ub 16, n_max=2)" \
-            "${OT_MX450_DREAM_Q8[@]}" -ub 16 --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
+        UB=16 run_case "4c. MX450 DREAM-Q8 (blk.6..16 + output.weight + DSpark -otd markov_w1=CPU, Q8_0 KV, n_max=2)" \
+            "${OT_MX450_DREAM_Q8[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
             "${DRAFT_MX450_ARGS[@]}" --spec-draft-n-max 2
 
         if (( SKIP_PROFILE == 0 )); then

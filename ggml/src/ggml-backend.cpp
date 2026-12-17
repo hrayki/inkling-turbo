@@ -2564,24 +2564,27 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     uint64_t prof_t_graph0 = 0;
     if (prof) {
         bool has_mmid = false;
-        int64_t max_tok = 0;
+        int64_t mmid_tok = 0;
+        int64_t draft_tok = 0;
         for (int s = 0; s < sched->n_splits; ++s) {
             const struct ggml_cgraph * g = &splits[s].graph;
             for (int n = 0; n < g->n_nodes; ++n) {
                 const struct ggml_tensor * t = g->nodes[n];
                 if (t->op == GGML_OP_MUL_MAT_ID && t->src[2]) {
                     has_mmid = true;
-                    if (t->src[2]->ne[1] > max_tok) {
-                        max_tok = t->src[2]->ne[1];
+                    if (t->src[2]->ne[1] > mmid_tok) {
+                        mmid_tok = t->src[2]->ne[1];
                     }
-                } else if (!has_mmid && t->op == GGML_OP_MUL_MAT && t->src[0] && t->src[1] && t->src[0]->ne[2] == 1 && t->src[1]->ne[2] == 1) {
-                    if (t->src[1]->ne[1] > max_tok) {
-                        max_tok = t->src[1]->ne[1];
+                } else if (t->op == GGML_OP_MUL_MAT && t->src[0] && t->src[1] &&
+                           t->src[0]->ne[1] > 50000 && t->src[1]->ne[2] == 1) {
+                    if (t->src[1]->ne[1] > draft_tok) {
+                        draft_tok = t->src[1]->ne[1];
                     }
                 }
             }
         }
-        const bool is_decode = (max_tok > 0 && max_tok <= 8);
+        const int64_t n_tok = has_mmid ? mmid_tok : draft_tok;
+        const bool is_decode = (n_tok > 0 && n_tok <= 8);
         inkling_prof_set_phase(has_mmid, is_decode);
         prof_phase = (has_mmid ? 0 : 2) + (is_decode ? 1 : 0);
         g_inkling_prof.sched[prof_phase].n_graphs++;
