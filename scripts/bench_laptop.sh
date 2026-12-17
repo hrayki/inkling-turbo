@@ -27,6 +27,9 @@ fi
 PHYS_CPUS=$(lscpu -p=CPU,CORE | awk -F, '!/^#/ && !seen[$2]++ {cpus = (cpus ? cpus "," : "") $1} END {print cpus}')
 N_PHYS=$(echo "$PHYS_CPUS" | awk -F, '{print NF}')
 echo ">>> Pinning $N_PHYS threads to physical cores: $PHYS_CPUS"
+if [[ -r /sys/kernel/mm/transparent_hugepage/enabled ]]; then
+    echo ">>> THP enabled=$(cat /sys/kernel/mm/transparent_hugepage/enabled) defrag=$(cat /sys/kernel/mm/transparent_hugepage/defrag 2>/dev/null || echo n/a)"
+fi
 
 # Detect if CUDA is linked in this build
 HAS_CUDA=0
@@ -86,7 +89,12 @@ OT_MX450_DREAM_Q8=(
     -ctk q8_0 -ctv q8_0
 )
 
-DRAFT_MX450_ARGS=(
+DRAFT_MX450_FULL=(
+    -md "$DRAFT" --spec-type draft-dspark -ngld 99
+    -ctkd q8_0 -ctvd q8_0
+)
+
+DRAFT_MX450_TRIM=(
     -md "$DRAFT" --spec-type draft-dspark -ngld 99
     -otd "markov_w1\.weight=CPU"
     -ctkd q8_0 -ctvd q8_0
@@ -133,14 +141,14 @@ if (( HAS_CUDA == 1 )); then
     fi
 
     if [[ -f "$DRAFT" ]]; then
-        UB=16 run_case "4c. MX450 DREAM-Q8 (blk.6..16 + output.weight + DSpark -otd markov_w1=CPU, Q8_0 KV, n_max=2)" \
-            "${OT_MX450_DREAM_Q8[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
-            "${DRAFT_MX450_ARGS[@]}" --spec-draft-n-max 2
+        run_case "4b. MX450 ALL-24 attn + FULL DSpark on GPU + Q8_0 KV, n_max=2" \
+            "${OT_MX450_ALL24_DRAFT[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
+            "${DRAFT_MX450_FULL[@]}" --spec-draft-n-max 2
 
         if (( SKIP_PROFILE == 0 )); then
             INKLING_PROFILE=1 run_case "4p. PROFILE ONLY (do not compare tok/s): 4b phase/op breakdown" \
                 "${OT_MX450_ALL24_DRAFT[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
-                "${DRAFT_MX450_ARGS[@]}" --spec-draft-n-max 2
+                "${DRAFT_MX450_FULL[@]}" --spec-draft-n-max 2
         fi
     fi
 else
@@ -157,4 +165,4 @@ echo ""
 echo "================================================================"
 echo "SUMMARY SCOREBOARD (full log: $LOG_FILE)"
 echo "================================================================"
-grep -E "^CASE:|CUDA0 model buffer|CUDA0 \(MX450\)|cpu_moe_cache:|cpu_moe_cache stats:|cpu_moe_cache decode:|Prompt:|Generation:|eval time|draft|accept|CUDA error|cudaMalloc failed|=== INKLING_PROFILE|SCHED |CPU |  op |=== END INKLING" "$LOG_FILE" || true
+grep -E "^CASE:|CUDA0 model buffer|CUDA0 \(MX450\)|cpu_moe_cache:|cpu_moe_cache stats:|cpu_moe_cache decode|Prompt:|Generation:|eval time|draft|accept|CUDA error|cudaMalloc failed|=== INKLING_PROFILE|SCHED |CPU |  op |=== END INKLING" "$LOG_FILE" || true

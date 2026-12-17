@@ -448,6 +448,103 @@ int main() {
         free(w_q8);
     }
 
+    {
+        const int64_t q5_in = 768, q5_out = 643;
+        const size_t w_bytes = ggml_row_size(GGML_TYPE_Q5_K, q5_in) * q5_out;
+        uint8_t * w_q5 = (uint8_t *) aligned_alloc(64, (w_bytes + 63) & ~63ULL);
+        fill_random_quantized(w_q5, GGML_TYPE_Q5_K, q5_in, q5_out, 8888);
+
+        auto run_mm_q5 = [&](const float * x_in, int64_t nt, bool use_ref) {
+            ggml_backend_cpu_set_n_threads(backend, 4);
+            ggml_backend_cpu_set_use_ref(backend, use_ref);
+            struct ggml_init_params ip = { 32 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * W = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, q5_in, q5_out);
+            ggml_tensor * X = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  q5_in, nt);
+            ggml_tensor * Y = ggml_mul_mat(ctx, W, X);
+            ggml_backend_buffer_t wb = ggml_backend_cpu_buffer_from_ptr(w_q5, ggml_nbytes(W));
+            W->buffer = wb; W->data = w_q5;
+            ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            memcpy(X->data, x_in, ggml_nbytes(X));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, Y);
+            ggml_backend_graph_compute(backend, gf);
+            std::vector<float> out(ggml_nelements(Y));
+            memcpy(out.data(), Y->data, ggml_nbytes(Y));
+            ggml_backend_buffer_free(b);
+            ggml_backend_buffer_free(wb);
+            ggml_free(ctx);
+            return out;
+        };
+
+        const int q5_ks[] = { 1, 2, 3, 4, 6, 8, 12 };
+        for (int nt : q5_ks) {
+            std::vector<float> x_in(q5_in * nt);
+            for (size_t i = 0; i < x_in.size(); ++i) x_in[i] = sinf((float)(i + 7) * 0.11f);
+            auto ref = run_mm_q5(x_in.data(), nt, true);
+            auto got = run_mm_q5(x_in.data(), nt, false);
+            double max_abs = 0.0, max_val = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                max_abs = std::max(max_abs, (double) fabsf(got[i] - ref[i]));
+                max_val = std::max(max_val, (double) fabsf(ref[i]));
+            }
+            printf("[TEST 4]  Q5_K AVX-512 VNNI MUL_MAT (ne01=643, K=%2d) vs AVX2 ref: max_abs=%.2e norm_err=%.2e\n",
+                   nt, max_abs, max_abs / (max_val + 1e-9));
+            if (max_abs / (max_val + 1e-9) > 2e-6) {
+                fprintf(stderr, "FAIL: Q5_K AVX-512 VNNI mismatch at K=%d!\n", nt);
+                free(w_q5); unlink(tmpl); return 1;
+            }
+        }
+        free(w_q5);
+    }
+
+    {
+        const int64_t n_ff = 1152, n_exp_u = 8, n_tok = 3;
+        std::vector<float> gu_in(2 * n_ff * n_exp_u * n_tok);
+        for (size_t i = 0; i < gu_in.size(); ++i) {
+            gu_in[i] = ((float)((int)(i % 401) - 200)) * 0.1f;
+        }
+        auto run_situ = [&](bool use_ref, float beta, float lb) {
+            ggml_backend_cpu_set_n_threads(backend, 4);
+            ggml_backend_cpu_set_use_ref(backend, use_ref);
+            struct ggml_init_params ip = { 32 * 1024 * 1024, nullptr, true };
+            ggml_context * ctx = ggml_init(ip);
+            ggml_tensor * gate_up = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 2 * n_ff, n_exp_u, n_tok);
+            ggml_tensor * gate = ggml_view_3d(ctx, gate_up, n_ff, n_exp_u, n_tok, gate_up->nb[1], gate_up->nb[2], 0);
+            ggml_tensor * up   = ggml_view_3d(ctx, gate_up, n_ff, n_exp_u, n_tok, gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
+            ggml_tensor * act  = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, gate, 1.0f / beta)), beta);
+            act = ggml_mul(ctx, act, ggml_sigmoid(ctx, gate));
+            ggml_tensor * up_t = lb > 0.0f ? ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, up, 1.0f / lb)), lb) : up;
+            ggml_tensor * out_t = ggml_mul(ctx, act, up_t);
+            ggml_backend_buffer_t b = ggml_backend_alloc_ctx_tensors(ctx, backend);
+            memcpy(gate_up->data, gu_in.data(), ggml_nbytes(gate_up));
+            ggml_cgraph * gf = ggml_new_graph(ctx);
+            ggml_build_forward_expand(gf, out_t);
+            ggml_backend_graph_compute(backend, gf);
+            std::vector<float> out(ggml_nelements(out_t));
+            memcpy(out.data(), out_t->data, ggml_nbytes(out_t));
+            ggml_backend_buffer_free(b);
+            ggml_free(ctx);
+            return out;
+        };
+        for (float lb : { 10.0f, 0.0f }) {
+            auto ref = run_situ(true, 6.0f, lb);
+            auto got = run_situ(false, 6.0f, lb);
+            double max_abs = 0.0, max_val = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                max_abs = std::max(max_abs, (double) fabsf(got[i] - ref[i]));
+                max_val = std::max(max_val, (double) fabsf(ref[i]));
+            }
+            printf("[TEST 5]  Fused AVX-512 SITU (lb=%.1f, 3D view 1152x8x3) vs ref: max_abs=%.2e norm_err=%.2e\n",
+                   lb, max_abs, max_abs / (max_val + 1e-9));
+            if (max_abs / (max_val + 1e-9) > 2e-6) {
+                fprintf(stderr, "FAIL: Fused SITU mismatch (lb=%.1f)!\n", lb);
+                unlink(tmpl); return 1;
+            }
+        }
+        ggml_backend_cpu_set_use_ref(backend, false);
+    }
+
     munmap(mapped, file_size);
     close(fd);
     unlink(tmpl);

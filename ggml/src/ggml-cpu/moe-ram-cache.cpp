@@ -905,6 +905,18 @@ void ggml_cpu_moe_cache_destroy(void * handle) {
             (unsigned long long) d_calls, avg_exps, (unsigned long long) d_hits, (unsigned long long) d_misses,
             dec_hr, dec_lhr, d_dbytes / 1e9, dec_ws,
             dec_ws > 1e-6 ? (d_dbytes / 1e9 / dec_ws) : 0.0);
+        for (size_t ip = 0; ip < cache->pools.size(); ++ip) {
+            const auto & p = *cache->pools[ip];
+            if (p.stat_dec_hits + p.stat_dec_misses == 0) {
+                continue;
+            }
+            const double phr = 100.0 * (double) p.stat_dec_hits / (double) (p.stat_dec_hits + p.stat_dec_misses);
+            const double pws = (double) p.stat_dec_io_wait_ns * 1e-9;
+            GGML_LOG_INFO("cpu_moe_cache decode pool %zu: hits=%llu misses=%llu (hit_rate=%.1f%%), O_DIRECT=%.2f GB, wait=%.2fs (eff=%.2f GB/s)\n",
+                ip, (unsigned long long) p.stat_dec_hits, (unsigned long long) p.stat_dec_misses, phr,
+                p.stat_dec_direct_bytes / 1e9, pws,
+                pws > 1e-6 ? (p.stat_dec_direct_bytes / 1e9 / pws) : 0.0);
+        }
     }
     inkling_prof_dump();
 
