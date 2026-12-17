@@ -257,7 +257,7 @@ public:
 // softcap_after_bias: softcap(base + bias) instead of leaving the logits uncapped
 // greedy: every draw is argmax, h_nextn packs only [token]
 static void build_dspark_markov_head(llm_graph_context & g, const llama_model & model, ggml_tensor * tokens, ggml_tensor * hidden = nullptr,
-        ggml_tensor * rnn_state = nullptr, bool softcap_after_bias = false, bool greedy = false) {
+        ggml_tensor * rnn_state = nullptr, bool softcap_after_bias = false, bool greedy = false, int64_t base_col_off = 0) {
     ggml_context * ctx0 = g.ctx0;
     auto         & res  = g.res;
 
@@ -272,9 +272,9 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     const bool is_rnn = model.dspark_joint_proj != nullptr;
     GGML_ASSERT(!is_rnn || hidden != nullptr);
 
-    ggml_tensor * base = res->t_logits; // [n_vocab, n_tokens]
+    ggml_tensor * base = res->t_logits;
     const int64_t n_vocab = base->ne[0];
-    const int64_t n_tok   = base->ne[1];
+    const int64_t n_tok   = tokens->ne[0];
 
     const auto it = model.gguf_kv.find("dflash.block_size");
     GGML_ASSERT(it != model.gguf_kv.end() && "DSpark draft requires 'dflash.block_size' in GGUF metadata");
@@ -296,7 +296,8 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     // anchor (committed last) token of every block: token 0 of each block, i.e. a strided view
     const size_t token_stride = (size_t) block_drafts * tokens->nb[0];
-    const size_t base_stride = (size_t) block_drafts * base->nb[1];
+    const size_t base_stride  = (size_t) (block_drafts - base_col_off) * base->nb[1];
+    GGML_ASSERT(base->ne[1] == (block_drafts - base_col_off) * n_blocks);
 
     ggml_tensor * prev = ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0);
     prev = ggml_cont_1d(ctx0, prev, n_blocks);
@@ -424,7 +425,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         }
 
         // position i of every block: strided view [n_vocab, n_blocks]
-        ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, i*base->nb[1]);
+        ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, (i - base_col_off)*base->nb[1]);
         ggml_tensor * col    = ggml_add(ctx0, base_i, bias);
         if (softcap > 0.0f) {
             col = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, col, 1.0f/softcap)), softcap);
@@ -474,6 +475,7 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
     // no output rows: nothing reads the block logits (the rnn head has no confidence head)
     if (!out_logits) {
+        res->t_logits = nullptr;
         return;
     }
 
@@ -532,13 +534,26 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
 
     ggml_tensor * cur = build_layers(inp_tokens);
 
-    build_logits(cur);
+    int64_t base_col_off = 0;
+    if (hparams.dspark_f_rnn && rnn_state && n_outputs == 0 && !model.dspark_conf_proj && ubatch.n_seqs_unq == 1 && n_tokens > 1) {
+        const auto it_anchor = model.gguf_kv.find("dflash.sample_from_anchor");
+        const auto it_bs     = model.gguf_kv.find("dflash.block_size");
+        const bool sample_from_anchor = it_anchor == model.gguf_kv.end() || it_anchor->second == "true";
+        const int64_t block_size = it_bs != model.gguf_kv.end() ? std::stoi(it_bs->second) : 0;
+        if (!sample_from_anchor && n_tokens <= block_size) {
+            base_col_off = 1;
+        }
+    }
 
-    // bias the draft logits with the Markov head
+    ggml_tensor * cur_logits = base_col_off > 0
+        ? ggml_view_2d(ctx0, cur, cur->ne[0], n_tokens - base_col_off, cur->nb[1], base_col_off * cur->nb[1])
+        : cur;
+    build_logits(cur_logits);
+
     if (!hparams.dspark_f_rnn) {
         build_dspark_markov_head(*this, model, inp_tokens);
     } else if (rnn_state) {
-        build_dspark_markov_head(*this, model, inp_tokens, cur, rnn_state, true, greedy);
+        build_dspark_markov_head(*this, model, inp_tokens, cur, rnn_state, true, greedy, base_col_off);
     }
 }
 
