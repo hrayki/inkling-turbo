@@ -148,7 +148,7 @@ static inline void ggml_nvfp4_gemm_cols_avx512(
             __m512 acc[(KC)];                                                                       \
             for (int k = 0; k < (KC); ++k) { acc[k] = _mm512_setzero_ps(); }                        \
             for (int ib = 0; ib < nb; ++ib) {                                                       \
-                if (ib + 6 < nb) {                                                                  \
+                if ((ib & 1) == 0 && ib + 6 < nb) {                                                 \
                     _mm_prefetch((const char *) &x0[ib + 6], _MM_HINT_T0);                          \
                     _mm_prefetch((const char *) &x1[ib + 6], _MM_HINT_T0);                          \
                     _mm_prefetch((const char *) &x2[ib + 6], _MM_HINT_T0);                          \

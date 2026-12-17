@@ -217,30 +217,49 @@ struct ram_class_lru {
         }
     }
 
-    // Choose a victim slot not pinned and with zero in-flight I/O. Returns -1 if all slots are busy.
     int32_t pick_victim(const std::vector<uint8_t> & pinned, const std::vector<uint8_t> & inflight_mask) const {
-        int32_t best = -1;
-        double  best_score = -1.0;
+        int32_t best_outer = -1;
+        double  best_outer_score = -1.0;
+        int32_t best_loop  = -1;
+        double  best_loop_score = -1.0;
         for (int c = 0; c < n_class; ++c) {
+            bool got_outer = false;
+            bool got_loop  = false;
             for (int32_t s = head[c]; s >= 0; s = next[s]) {
                 if (pinned[s] || inflight_mask[s] != 0) {
                     continue;
                 }
                 const int32_t key = key_of[s];
                 if (key < 0) {
-                    return s; // free slot
+                    return s;
                 }
                 const int32_t l     = key_layer(key);
-                const int64_t age   = std::max<int64_t>(0, clock[l] - last_use[key]);
-                const double  score = std::ldexp((double) (age + 1), -c) / (double) loop_boost[l];
-                if (score > best_score) {
-                    best       = s;
-                    best_score = score;
+                const bool    is_lp = loop_boost[l] > 1.0f;
+                if ((is_lp && got_loop) || (!is_lp && got_outer)) {
+                    continue;
                 }
-                break; // head-most eligible slot in class c
+                const int64_t age   = std::max<int64_t>(0, clock[l] - last_use[key]);
+                const double  b     = (double) loop_boost[l];
+                const double  score = std::ldexp((double) (age + 1), -c) / (b * b);
+                if (is_lp) {
+                    got_loop = true;
+                    if (score > best_loop_score) {
+                        best_loop       = s;
+                        best_loop_score = score;
+                    }
+                } else {
+                    got_outer = true;
+                    if (score > best_outer_score) {
+                        best_outer       = s;
+                        best_outer_score = score;
+                    }
+                }
+                if (got_outer && got_loop) {
+                    break;
+                }
             }
         }
-        return best;
+        return (best_outer >= 0) ? best_outer : best_loop;
     }
 };
 
@@ -821,6 +840,8 @@ void * ggml_cpu_moe_cache_create(
         }
     }
 
+    const char * thp_env = getenv("INKLING_MOE_THP");
+    const bool use_thp = (thp_env != nullptr && thp_env[0] != '\0' && thp_env[0] != '0');
     size_t total_allocated = 0;
     for (size_t ip = 0; ip < n_pools; ++ip) {
         cache_pool & p = *cache->pools[ip];
@@ -828,14 +849,19 @@ void * ggml_cpu_moe_cache_create(
         p.n_slots   = pool_slots[ip];
         p.slab_size = (size_t) p.n_slots * p.slot_stride;
 
+        const size_t slab_align = use_thp ? std::max<size_t>(p.align, 2ull * 1024 * 1024) : p.align;
         void * raw = nullptr;
-        if (posix_memalign(&raw, p.align, p.slab_size) != 0 || raw == nullptr) {
+        if (posix_memalign(&raw, slab_align, p.slab_size) != 0 || raw == nullptr) {
             GGML_LOG_WARN("cpu_moe_cache: failed to allocate %.2f MiB slab for pool %zu\n",
                 p.slab_size / 1048576.0, ip);
             return nullptr;
         }
         p.slab = (uint8_t *) raw;
-        // Let pages fault lazily on O_DIRECT fills (avoid upfront memset + THP compaction PSI spikes that trip systemd-oomd)
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (use_thp) {
+            madvise(p.slab, p.slab_size, MADV_HUGEPAGE);
+        }
+#endif
 
         std::vector<float> boosts(p.layers.size());
         for (size_t il = 0; il < p.layers.size(); ++il) {
@@ -888,8 +914,8 @@ void * ggml_cpu_moe_cache_create(
         g_active_caches.fetch_add(1, std::memory_order_release);
     }
 
-    GGML_LOG_INFO("cpu_moe_cache: active, total RAM slab = %.2f GiB (MemAvailable was %.2f GiB, experts = %.2f GiB)\n",
-        total_allocated / 1073741824.0, mem_avail / 1073741824.0, total_expert_bytes / 1073741824.0);
+        GGML_LOG_INFO("cpu_moe_cache: active, total RAM slab = %.2f GiB (MemAvailable was %.2f GiB, experts = %.2f GiB, thp=%d)\n",
+            total_allocated / 1073741824.0, mem_avail / 1073741824.0, total_expert_bytes / 1073741824.0, use_thp ? 1 : 0);
 
     return cache.release();
 #endif
@@ -947,9 +973,9 @@ void ggml_cpu_moe_cache_destroy(void * handle) {
         const double dec_lhr  = (d_lhits + d_lmisses > 0) ? (100.0 * (double) d_lhits / (double) (d_lhits + d_lmisses)) : 0.0;
         const double dec_ws   = (double) d_wait_ns * 1e-9;
         const double avg_exps = d_calls > 0 ? (double) d_active / (double) d_calls : 0.0;
-        GGML_LOG_INFO("cpu_moe_cache decode: calls=%llu avg_exps=%.1f hits=%llu misses=%llu (hit_rate=%.1f%%, looped_core=%.1f%%), O_DIRECT=%.2f GB, wait=%.2fs (eff=%.2f GB/s)\n",
+        GGML_LOG_INFO("cpu_moe_cache decode: calls=%llu avg_exps=%.1f hits=%llu misses=%llu (hit_rate=%.1f%%, looped_core=%.1f%% [%llu misses]), O_DIRECT=%.2f GB, wait=%.2fs (eff=%.2f GB/s)\n",
             (unsigned long long) d_calls, avg_exps, (unsigned long long) d_hits, (unsigned long long) d_misses,
-            dec_hr, dec_lhr, d_dbytes / 1e9, dec_ws,
+            dec_hr, dec_lhr, (unsigned long long) d_lmisses, d_dbytes / 1e9, dec_ws,
             dec_ws > 1e-6 ? (d_dbytes / 1e9 / dec_ws) : 0.0);
         for (size_t ip = 0; ip < cache->pools.size(); ++ip) {
             const auto & p = *cache->pools[ip];
@@ -963,6 +989,23 @@ void ggml_cpu_moe_cache_destroy(void * handle) {
                 p.stat_dec_direct_bytes / 1e9, pws,
                 pws > 1e-6 ? (p.stat_dec_direct_bytes / 1e9 / pws) : 0.0);
         }
+#if defined(__linux__)
+        if (FILE * f = fopen("/proc/self/status", "r")) {
+            char line[256];
+            unsigned long long thp_kb = 0, rss_kb = 0;
+            while (fgets(line, sizeof(line), f)) {
+                unsigned long long v = 0;
+                if (sscanf(line, "AnonHugePages: %llu kB", &v) == 1) {
+                    thp_kb = v;
+                } else if (sscanf(line, "VmRSS: %llu kB", &v) == 1) {
+                    rss_kb = v;
+                }
+            }
+            fclose(f);
+            GGML_LOG_INFO("cpu_moe_cache mem: VmRSS=%.2f GiB AnonHugePages=%.2f GiB\n",
+                rss_kb / 1048576.0, thp_kb / 1048576.0);
+        }
+#endif
     }
     inkling_prof_dump();
 

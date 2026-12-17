@@ -131,7 +131,12 @@ run_case() {
     echo "================================================================" | tee -a "$LOG_FILE"
     print_hw_state
 
-    taskset -c "$cpus" "$BUILD_DIR/bin/llama-cli" \
+    local perf_prefix=()
+    if [[ "${USE_PERF:-0}" == "1" ]] && command -v perf >/dev/null 2>&1 && perf stat -e cycles,instructions,dTLB-loads,dTLB-load-misses,LLC-loads,LLC-load-misses true >/dev/null 2>&1; then
+        perf_prefix=(perf stat -e cycles,instructions,dTLB-loads,dTLB-load-misses,LLC-loads,LLC-load-misses)
+    fi
+
+    "${perf_prefix[@]}" taskset -c "$cpus" "$BUILD_DIR/bin/llama-cli" \
         -m "$MODEL" \
         -t "$nth" -tb "$nth" \
         -c "$CTX" -n "$N_PRED" \
@@ -163,24 +168,18 @@ if (( HAS_CUDA == 1 )); then
     fi
 
     if [[ -f "$DRAFT" ]]; then
-        UB=16 run_case "4e. MX450 ALL-24 attn + output.weight + markov_w2 on GPU, DSpark body on CPU (Q8_0 KV, n_max=2)" \
+        UB=16 run_case "4e. MX450 ALL-24 attn + output.weight + markov_w2, pinned looped core (4 KiB pages, n_max=2)" \
             "${OT_MX450_ALL24_LMHEAD[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
             "${DRAFT_CPU_GPU_W2[@]}" --spec-draft-n-max 2
 
-        UB=16 run_case "4d. MX450 ALL-24 attn + output.weight on GPU, DSpark on CPU sharing CUDA0 lm_head (Q8_0 KV, n_max=2)" \
+        UB=16 INKLING_MOE_THP=1 run_case "4e-thp. MX450 ALL-24 attn + output.weight + markov_w2, pinned looped core (2 MiB THP, n_max=2)" \
             "${OT_MX450_ALL24_LMHEAD[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
-            "${DRAFT_CPU_SHARE_LMHEAD[@]}" --spec-draft-n-max 2
+            "${DRAFT_CPU_GPU_W2[@]}" --spec-draft-n-max 2
 
         if (( SKIP_PROFILE == 0 )); then
-            if ! grep -qE "cudaMalloc failed|CUDA error|out of memory" "$LOG_FILE"; then
-                UB=16 INKLING_PROFILE=1 run_case "4p. PROFILE ONLY (do not compare tok/s): 4e phase/op breakdown" \
-                    "${OT_MX450_ALL24_LMHEAD[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
-                    "${DRAFT_CPU_GPU_W2[@]}" --spec-draft-n-max 2
-            else
-                UB=16 INKLING_PROFILE=1 run_case "4p. PROFILE ONLY (do not compare tok/s): 4d phase/op breakdown" \
-                    "${OT_MX450_ALL24_LMHEAD[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
-                    "${DRAFT_CPU_SHARE_LMHEAD[@]}" --spec-draft-n-max 2
-            fi
+            UB=16 INKLING_MOE_THP=1 INKLING_PROFILE=1 USE_PERF=1 run_case "4p. PROFILE + PMU (do not compare tok/s): 4e-thp phase/op + dTLB/LLC" \
+                "${OT_MX450_ALL24_LMHEAD[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
+                "${DRAFT_CPU_GPU_W2[@]}" --spec-draft-n-max 2
         fi
     fi
 else
@@ -197,4 +196,4 @@ echo ""
 echo "================================================================"
 echo "SUMMARY SCOREBOARD (full log: $LOG_FILE)"
 echo "================================================================"
-grep -E "^CASE:|>>> HW state:|CUDA0 model buffer|CUDA0 \(MX450\)|sharing the compute|cpu_moe_cache:|cpu_moe_cache stats:|cpu_moe_cache decode|Prompt:|Generation:|eval time|draft|accept|CUDA error|cudaMalloc failed|=== INKLING_PROFILE|SCHED |CPU |  op |=== END INKLING" "$LOG_FILE" || true
+grep -E "^CASE:|>>> HW state:|CUDA0 model buffer|CUDA0 \(MX450\)|sharing the compute|cpu_moe_cache:|cpu_moe_cache stats:|cpu_moe_cache decode|cpu_moe_cache mem:|Prompt:|Generation:|eval time|draft|accept|CUDA error|cudaMalloc failed|=== INKLING_PROFILE|SCHED |CPU |  op |=== END INKLING|cycles|instructions|dTLB|LLC" "$LOG_FILE" || true
