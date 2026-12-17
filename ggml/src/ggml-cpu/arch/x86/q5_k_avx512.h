@@ -20,22 +20,16 @@ typedef struct __attribute__((aligned(64))) {
     ggml_q5_k_y_entry_t e[GGML_Q5_K_MAX_NB * GGML_Q5_K_MAX_K];
 } ggml_q5_k_packed_y_t;
 
-static inline void ggml_q5_k_pack_y_strip_avx512(
-        ggml_q5_k_packed_y_t * GGML_RESTRICT py,
-        const block_q8_K * const * GGML_RESTRICT y_ptrs,
-        const int K,
+static inline void ggml_q5_k_pack_y_col_avx512(
+        ggml_q5_k_y_entry_t * GGML_RESTRICT dst_col,
+        const block_q8_K * GGML_RESTRICT y,
         const int nb) {
     for (int ib = 0; ib < nb; ++ib) {
-        const int base = ib * K;
-        for (int k = 0; k < K; ++k) {
-            const block_q8_K * y = &y_ptrs[k][ib];
-            ggml_q5_k_y_entry_t * dst = &py->e[base + k];
-            memcpy(dst->qs, y->qs, 256);
-            for (int s = 0; s < 8; ++s) {
-                dst->bsums8[s] = (int16_t) (y->bsums[2 * s + 0] + y->bsums[2 * s + 1]);
-            }
-            dst->d = y->d;
+        memcpy(dst_col[ib].qs, y[ib].qs, 256);
+        for (int s = 0; s < 8; ++s) {
+            dst_col[ib].bsums8[s] = (int16_t) (y[ib].bsums[2 * s + 0] + y[ib].bsums[2 * s + 1]);
         }
+        dst_col[ib].d = y[ib].d;
     }
 }
 
@@ -91,13 +85,13 @@ static inline __m512i ggml_q5_k_sc_vec(uint8_t s0, uint8_t s1) {
         _mm256_set1_epi32((int32_t) s1), 1);
 }
 
-static inline void ggml_q5_k_gemv_k1_avx512(
+static inline void ggml_q5_k_gemm_k1_cols_avx512(
         const char * GGML_RESTRICT src0,
         const size_t nb01,
         const int64_t ir0_start,
         const int64_t ir0_end,
         const int nb,
-        const ggml_q5_k_packed_y_t * GGML_RESTRICT py,
+        const ggml_q5_k_y_entry_t * GGML_RESTRICT y0,
         float * GGML_RESTRICT dst0) {
     const __m256i m4   = _mm256_set1_epi8(0x0f);
     const __m256i v16  = _mm256_set1_epi8(16);
@@ -108,79 +102,64 @@ static inline void ggml_q5_k_gemv_k1_avx512(
         _mm256_set1_epi8(16), _mm256_set1_epi8(32),
         _mm256_set1_epi8(64), _mm256_set1_epi8((char) 128),
     };
-
     const int64_t n_rows  = ir0_end - ir0_start;
     const int64_t n_rows2 = n_rows & ~1LL;
     int64_t r = 0;
-
     for (; r < n_rows2; r += 2) {
         const int64_t ir0 = ir0_start + r;
         const block_q5_K * x0 = (const block_q5_K *) (src0 + (ir0 + 0) * nb01);
         const block_q5_K * x1 = (const block_q5_K *) (src0 + (ir0 + 1) * nb01);
-
         __m512 acc0 = _mm512_setzero_ps();
         __m512 acc1 = _mm512_setzero_ps();
         float summs0 = 0.0f;
         float summs1 = 0.0f;
-
         for (int ib = 0; ib < nb; ++ib) {
             if (ib + 2 < nb) {
                 _mm_prefetch((const char *) &x0[ib + 2], _MM_HINT_T0);
                 _mm_prefetch((const char *) &x1[ib + 2], _MM_HINT_T0);
+            } else if (ib == nb - 2 && r + 2 < n_rows2) {
+                _mm_prefetch(src0 + (ir0 + 2) * nb01, _MM_HINT_T0);
+                _mm_prefetch(src0 + (ir0 + 3) * nb01, _MM_HINT_T0);
             }
-            const ggml_q5_k_y_entry_t * ye = &py->e[ib];
-
             uint8_t sc0[8], sc1[8];
             __m128i mn0, mn1;
             ggml_q5_k_unpack_scales_mins(x0[ib].scales, sc0, &mn0);
             ggml_q5_k_unpack_scales_mins(x1[ib].scales, sc1, &mn1);
-
-            const float dy = ye->d;
-            summs0 += (-dy * GGML_CPU_FP16_TO_FP32(x0[ib].dmin)) * (float) ggml_q5_k_dot_mins_bsums(mn0, ye->bsums8);
-            summs1 += (-dy * GGML_CPU_FP16_TO_FP32(x1[ib].dmin)) * (float) ggml_q5_k_dot_mins_bsums(mn1, ye->bsums8);
-
+            const float dy = y0[ib].d;
+            summs0 += (-dy * GGML_CPU_FP16_TO_FP32(x0[ib].dmin)) * (float) ggml_q5_k_dot_mins_bsums(mn0, y0[ib].bsums8);
+            summs1 += (-dy * GGML_CPU_FP16_TO_FP32(x1[ib].dmin)) * (float) ggml_q5_k_dot_mins_bsums(mn1, y0[ib].bsums8);
             const __m256i h0 = _mm256_loadu_si256((const __m256i *) x0[ib].qh);
             const __m256i h1 = _mm256_loadu_si256((const __m256i *) x1[ib].qh);
-
             __m512i sumi0 = zero;
             __m512i sumi1 = zero;
-
             for (int j = 0; j < 4; ++j) {
-                const __m512i yq = _mm512_load_si512((const __m512i *) (ye->qs + 64 * j));
+                const __m512i yq = _mm512_load_si512((const __m512i *) (y0[ib].qs + 64 * j));
                 const __m512i w0 = ggml_q5_k_unpack_64(x0[ib].qs + 32 * j, h0, bmasks[2 * j], bmasks[2 * j + 1], m4, v16);
                 const __m512i w1 = ggml_q5_k_unpack_64(x1[ib].qs + 32 * j, h1, bmasks[2 * j], bmasks[2 * j + 1], m4, v16);
-
-                const __m512i p0 = _mm512_dpbusd_epi32(zero, w0, yq);
-                const __m512i p1 = _mm512_dpbusd_epi32(zero, w1, yq);
-
-                sumi0 = _mm512_add_epi32(sumi0, _mm512_mullo_epi32(p0, ggml_q5_k_sc_vec(sc0[2 * j], sc0[2 * j + 1])));
-                sumi1 = _mm512_add_epi32(sumi1, _mm512_mullo_epi32(p1, ggml_q5_k_sc_vec(sc1[2 * j], sc1[2 * j + 1])));
+                sumi0 = _mm512_add_epi32(sumi0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, yq), ggml_q5_k_sc_vec(sc0[2 * j], sc0[2 * j + 1])));
+                sumi1 = _mm512_add_epi32(sumi1, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w1, yq), ggml_q5_k_sc_vec(sc1[2 * j], sc1[2 * j + 1])));
             }
-
             acc0 = _mm512_fmadd_ps(_mm512_set1_ps(dy * GGML_CPU_FP16_TO_FP32(x0[ib].d)), _mm512_cvtepi32_ps(sumi0), acc0);
             acc1 = _mm512_fmadd_ps(_mm512_set1_ps(dy * GGML_CPU_FP16_TO_FP32(x1[ib].d)), _mm512_cvtepi32_ps(sumi1), acc1);
         }
-
         dst0[ir0 + 0] = _mm512_reduce_add_ps(acc0) + summs0;
         dst0[ir0 + 1] = _mm512_reduce_add_ps(acc1) + summs1;
     }
-
     for (; r < n_rows; ++r) {
         const int64_t ir0 = ir0_start + r;
         const block_q5_K * x0 = (const block_q5_K *) (src0 + ir0 * nb01);
         __m512 acc0 = _mm512_setzero_ps();
         float summs0 = 0.0f;
         for (int ib = 0; ib < nb; ++ib) {
-            const ggml_q5_k_y_entry_t * ye = &py->e[ib];
             uint8_t sc0[8];
             __m128i mn0;
             ggml_q5_k_unpack_scales_mins(x0[ib].scales, sc0, &mn0);
-            const float dy = ye->d;
-            summs0 += (-dy * GGML_CPU_FP16_TO_FP32(x0[ib].dmin)) * (float) ggml_q5_k_dot_mins_bsums(mn0, ye->bsums8);
+            const float dy = y0[ib].d;
+            summs0 += (-dy * GGML_CPU_FP16_TO_FP32(x0[ib].dmin)) * (float) ggml_q5_k_dot_mins_bsums(mn0, y0[ib].bsums8);
             const __m256i h0 = _mm256_loadu_si256((const __m256i *) x0[ib].qh);
             __m512i sumi0 = zero;
             for (int j = 0; j < 4; ++j) {
-                const __m512i yq = _mm512_load_si512((const __m512i *) (ye->qs + 64 * j));
+                const __m512i yq = _mm512_load_si512((const __m512i *) (y0[ib].qs + 64 * j));
                 const __m512i w0 = ggml_q5_k_unpack_64(x0[ib].qs + 32 * j, h0, bmasks[2 * j], bmasks[2 * j + 1], m4, v16);
                 sumi0 = _mm512_add_epi32(sumi0, _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, yq), ggml_q5_k_sc_vec(sc0[2 * j], sc0[2 * j + 1])));
             }
@@ -190,14 +169,14 @@ static inline void ggml_q5_k_gemv_k1_avx512(
     }
 }
 
-#define GGML_Q5_K_DEFINE_GEMM_K(K)                                                              \
-static inline void ggml_q5_k_gemm_k##K##_avx512(                                                \
+#define GGML_Q5_K_DEFINE_1ROW_K(K)                                                              \
+static inline void ggml_q5_k_gemm_k##K##_cols_avx512(                                           \
         const char * GGML_RESTRICT src0,                                                        \
         const size_t nb01,                                                                      \
         const int64_t ir0_start,                                                                \
         const int64_t ir0_end,                                                                  \
         const int nb,                                                                           \
-        const ggml_q5_k_packed_y_t * GGML_RESTRICT py,                                          \
+        const ggml_q5_k_y_entry_t * const * GGML_RESTRICT y_cols,                               \
         float * const * GGML_RESTRICT dst_ptrs) {                                               \
     const __m256i m4   = _mm256_set1_epi8(0x0f);                                                \
     const __m256i v16  = _mm256_set1_epi8(16);                                                  \
@@ -214,13 +193,12 @@ static inline void ggml_q5_k_gemm_k##K##_avx512(                                
         const block_q5_K * x0 = (const block_q5_K *) (src0 + ir0 * nb01);                       \
         __m512 acc[K];                                                                          \
         float summs[K];                                                                         \
-        for (int k = 0; k < K; ++k) {                                                           \
-            acc[k] = _mm512_setzero_ps();                                                       \
-            summs[k] = 0.0f;                                                                    \
-        }                                                                                       \
+        for (int k = 0; k < K; ++k) { acc[k] = _mm512_setzero_ps(); summs[k] = 0.0f; }          \
         for (int ib = 0; ib < nb; ++ib) {                                                       \
             if (ib + 2 < nb) {                                                                  \
                 _mm_prefetch((const char *) &x0[ib + 2], _MM_HINT_T0);                          \
+            } else if (ib == nb - 2 && r + 1 < n_rows) {                                        \
+                _mm_prefetch(src0 + (ir0 + 1) * nb01, _MM_HINT_T0);                             \
             }                                                                                   \
             uint8_t sc0[8];                                                                     \
             __m128i mn0;                                                                        \
@@ -228,23 +206,21 @@ static inline void ggml_q5_k_gemm_k##K##_avx512(                                
             const float dx    = GGML_CPU_FP16_TO_FP32(x0[ib].d);                                \
             const float dxmin = -GGML_CPU_FP16_TO_FP32(x0[ib].dmin);                            \
             const __m256i h0  = _mm256_loadu_si256((const __m256i *) x0[ib].qh);                \
-            const ggml_q5_k_y_entry_t * ye = &py->e[ib * K];                                    \
             __m512i sumi[K];                                                                    \
             for (int k = 0; k < K; ++k) {                                                       \
                 sumi[k] = zero;                                                                 \
-                summs[k] += (dxmin * ye[k].d) * (float) ggml_q5_k_dot_mins_bsums(mn0, ye[k].bsums8); \
+                summs[k] += (dxmin * y_cols[k][ib].d) * (float) ggml_q5_k_dot_mins_bsums(mn0, y_cols[k][ib].bsums8); \
             }                                                                                   \
             for (int j = 0; j < 4; ++j) {                                                       \
                 const __m512i w0  = ggml_q5_k_unpack_64(x0[ib].qs + 32 * j, h0, bmasks[2 * j], bmasks[2 * j + 1], m4, v16); \
                 const __m512i scv = ggml_q5_k_sc_vec(sc0[2 * j], sc0[2 * j + 1]);               \
                 for (int k = 0; k < K; ++k) {                                                   \
-                    const __m512i yq = _mm512_load_si512((const __m512i *) (ye[k].qs + 64 * j)); \
-                    const __m512i p  = _mm512_dpbusd_epi32(zero, w0, yq);                       \
-                    sumi[k] = _mm512_add_epi32(sumi[k], _mm512_mullo_epi32(p, scv));            \
+                    const __m512i yq = _mm512_load_si512((const __m512i *) (y_cols[k][ib].qs + 64 * j)); \
+                    sumi[k] = _mm512_add_epi32(sumi[k], _mm512_mullo_epi32(_mm512_dpbusd_epi32(zero, w0, yq), scv)); \
                 }                                                                               \
             }                                                                                   \
             for (int k = 0; k < K; ++k) {                                                       \
-                acc[k] = _mm512_fmadd_ps(_mm512_set1_ps(dx * ye[k].d), _mm512_cvtepi32_ps(sumi[k]), acc[k]); \
+                acc[k] = _mm512_fmadd_ps(_mm512_set1_ps(dx * y_cols[k][ib].d), _mm512_cvtepi32_ps(sumi[k]), acc[k]); \
             }                                                                                   \
         }                                                                                       \
         for (int k = 0; k < K; ++k) {                                                           \
@@ -253,26 +229,26 @@ static inline void ggml_q5_k_gemm_k##K##_avx512(                                
     }                                                                                           \
 }
 
-GGML_Q5_K_DEFINE_GEMM_K(2)
-GGML_Q5_K_DEFINE_GEMM_K(3)
-GGML_Q5_K_DEFINE_GEMM_K(4)
+GGML_Q5_K_DEFINE_1ROW_K(2)
+GGML_Q5_K_DEFINE_1ROW_K(3)
+GGML_Q5_K_DEFINE_1ROW_K(4)
 
-#undef GGML_Q5_K_DEFINE_GEMM_K
+#undef GGML_Q5_K_DEFINE_1ROW_K
 
-static inline void ggml_q5_k_gemm_strip_avx512(
+static inline void ggml_q5_k_gemm_cols_avx512(
         const char * GGML_RESTRICT src0,
         const size_t nb01,
         const int64_t ir0_start,
         const int64_t ir0_end,
         const int nb,
-        const ggml_q5_k_packed_y_t * GGML_RESTRICT py,
+        const ggml_q5_k_y_entry_t * const * GGML_RESTRICT y_cols,
         float * const * GGML_RESTRICT dst_ptrs,
         const int K) {
     switch (K) {
-        case 1: ggml_q5_k_gemv_k1_avx512(src0, nb01, ir0_start, ir0_end, nb, py, dst_ptrs[0]); break;
-        case 2: ggml_q5_k_gemm_k2_avx512(src0, nb01, ir0_start, ir0_end, nb, py, dst_ptrs);    break;
-        case 3: ggml_q5_k_gemm_k3_avx512(src0, nb01, ir0_start, ir0_end, nb, py, dst_ptrs);    break;
-        case 4: ggml_q5_k_gemm_k4_avx512(src0, nb01, ir0_start, ir0_end, nb, py, dst_ptrs);    break;
+        case 1: ggml_q5_k_gemm_k1_cols_avx512(src0, nb01, ir0_start, ir0_end, nb, y_cols[0], dst_ptrs[0]); break;
+        case 2: ggml_q5_k_gemm_k2_cols_avx512(src0, nb01, ir0_start, ir0_end, nb, y_cols, dst_ptrs);       break;
+        case 3: ggml_q5_k_gemm_k3_cols_avx512(src0, nb01, ir0_start, ir0_end, nb, y_cols, dst_ptrs);       break;
+        case 4: ggml_q5_k_gemm_k4_cols_avx512(src0, nb01, ir0_start, ir0_end, nb, y_cols, dst_ptrs);       break;
         default: break;
     }
 }

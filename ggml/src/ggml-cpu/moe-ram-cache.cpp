@@ -205,11 +205,11 @@ struct ram_class_lru {
         list_of[s] = (int8_t) c;
     }
 
-    void touch(int32_t l, int32_t e) {
+    void touch(int32_t l, int32_t e, float count) {
         const int32_t key = make_key(l, e);
         const int64_t age = (last_use[key] >= 0) ? (clock[l] - last_use[key]) : 0;
         const float dec   = (last_use[key] >= 0) ? std::exp2(-(float) age / crf_half_life) : 0.0f;
-        crf[key]          = std::fma(crf[key], dec, loop_boost[l]);
+        crf[key]          = std::fma(crf[key], dec, loop_boost[l] * count);
         last_use[key]     = clock[l];
         const int32_t s   = slot_of[key];
         if (s >= 0) {
@@ -754,33 +754,79 @@ void * ggml_cpu_moe_cache_create(
         return nullptr;
     }
 
-    // Weight budget split across pools by (sum of loop_weight * layer_bytes).
-    // On Inkling 2 Mini (12 looped layers x3 in Pool 0 + 8 outer in Pool 0, 4 outer in Pool 1),
-    // Pool 0 receives ~88% of budget so 100% of the 6.88 GB looped core fits permanently in RAM!
-    double total_weighted = 0.0;
-    std::vector<double> pool_weight(cache->pools.size(), 0.0);
-    for (size_t ip = 0; ip < cache->pools.size(); ++ip) {
+    const size_t n_pools = cache->pools.size();
+    std::vector<int32_t> pool_slots(n_pools, 0);
+    std::vector<int32_t> pool_max(n_pools, 0);
+    std::vector<size_t>  pool_loop_bytes(n_pools, 0);
+    std::vector<size_t>  pool_outer_bytes(n_pools, 0);
+    size_t rem_budget = budget_bytes;
+
+    const int32_t min_floor = (budget_bytes >= 256ull * 1024 * 1024) ? 16 : 8;
+    for (size_t ip = 0; ip < n_pools; ++ip) {
         const cache_pool & p = *cache->pools[ip];
-        double w = 0.0;
+        pool_max[ip] = (int32_t) p.layers.size() * p.n_experts;
+        const int32_t floor_ns = std::min(pool_max[ip], min_floor);
+        pool_slots[ip] = floor_ns;
+        const size_t floor_bytes = (size_t) floor_ns * p.slot_stride;
+        rem_budget = (rem_budget > floor_bytes) ? (rem_budget - floor_bytes) : 0;
         for (const auto & l : p.layers) {
-            w += (double) l.loop_weight * (double) l.n_experts * (double) p.slot_stride;
+            const size_t lb = (size_t) l.n_experts * p.slot_stride;
+            if (l.loop_weight > 1.0f) {
+                pool_loop_bytes[ip] += lb;
+            } else {
+                pool_outer_bytes[ip] += lb;
+            }
         }
-        pool_weight[ip] = w;
-        total_weighted += w;
+    }
+
+    size_t total_loop_need = 0;
+    for (size_t ip = 0; ip < n_pools; ++ip) {
+        const cache_pool & p = *cache->pools[ip];
+        const size_t cur_b = (size_t) pool_slots[ip] * p.slot_stride;
+        total_loop_need += (pool_loop_bytes[ip] > cur_b) ? (pool_loop_bytes[ip] - cur_b) : 0;
+    }
+    if (rem_budget > 0 && total_loop_need > 0) {
+        const size_t give_loop = std::min(rem_budget, total_loop_need);
+        size_t spent = 0;
+        for (size_t ip = 0; ip < n_pools; ++ip) {
+            const cache_pool & p = *cache->pools[ip];
+            const size_t cur_b = (size_t) pool_slots[ip] * p.slot_stride;
+            const size_t need = (pool_loop_bytes[ip] > cur_b) ? (pool_loop_bytes[ip] - cur_b) : 0;
+            if (need == 0) {
+                continue;
+            }
+            const size_t share = (size_t) ((double) give_loop * ((double) need / (double) total_loop_need));
+            int32_t add = (int32_t) (share / p.slot_stride);
+            add = std::min(add, pool_max[ip] - pool_slots[ip]);
+            pool_slots[ip] += add;
+            spent += (size_t) add * p.slot_stride;
+        }
+        rem_budget = (rem_budget > spent) ? (rem_budget - spent) : 0;
+    }
+
+    size_t total_outer_bytes = 0;
+    for (size_t ip = 0; ip < n_pools; ++ip) {
+        total_outer_bytes += pool_outer_bytes[ip];
+    }
+    if (rem_budget > 0 && total_outer_bytes > 0) {
+        for (size_t ip = 0; ip < n_pools; ++ip) {
+            const cache_pool & p = *cache->pools[ip];
+            if (pool_outer_bytes[ip] == 0) {
+                continue;
+            }
+            const size_t share = (size_t) ((double) rem_budget * ((double) pool_outer_bytes[ip] / (double) total_outer_bytes));
+            int32_t add = (int32_t) (share / p.slot_stride);
+            add = std::min(add, pool_max[ip] - pool_slots[ip]);
+            pool_slots[ip] += add;
+        }
     }
 
     size_t total_allocated = 0;
-    for (size_t ip = 0; ip < cache->pools.size(); ++ip) {
+    for (size_t ip = 0; ip < n_pools; ++ip) {
         cache_pool & p = *cache->pools[ip];
-        const int32_t max_slots = (int32_t) p.layers.size() * p.n_experts;
-        const size_t p_budget   = (size_t) ((double) budget_bytes * (pool_weight[ip] / total_weighted));
-        int32_t ns              = (int32_t) (p_budget / p.slot_stride);
-        ns                      = std::min(ns, max_slots);
-        if (ns < 16) {
-            ns = std::min(max_slots, 16);
-        }
-        p.n_slots   = ns;
-        p.slab_size = (size_t) ns * p.slot_stride;
+        const int32_t max_slots = pool_max[ip];
+        p.n_slots   = pool_slots[ip];
+        p.slab_size = (size_t) p.n_slots * p.slot_stride;
 
         void * raw = nullptr;
         if (posix_memalign(&raw, p.align, p.slab_size) != 0 || raw == nullptr) {
@@ -975,12 +1021,11 @@ ggml_cpu_moe_plan * ggml_cpu_moe_cache_begin(
 
     pool.pinned_slots_list.clear();
 
-    // Pass 1: touch & pin all currently cached active experts so victim() never evicts them
     for (int32_t i = 0; i < n_active; ++i) {
         const int32_t e   = active[i];
         const int32_t key = pool.lru.make_key(l_idx, e);
         if (t_idx == 0) {
-            pool.lru.touch(l_idx, e);
+            pool.lru.touch(l_idx, e, (float) matrix_row_counts[e]);
         }
         const int32_t s = pool.lru.slot_of[key];
         if (s >= 0) {

@@ -1543,15 +1543,16 @@ UseGgmlGemm1:;
             static _Thread_local ggml_q5_k_packed_y_t py_q5k;
             for (int64_t ir1_off = 0; ir1_off < ne11; ir1_off += GGML_Q5_K_MAX_K) {
                 const int K = (int) MIN((int64_t) GGML_Q5_K_MAX_K, ne11 - ir1_off);
-                const block_q8_K * y_ptrs[GGML_Q5_K_MAX_K];
+                const ggml_q5_k_y_entry_t * y_cols[GGML_Q5_K_MAX_K];
                 float * dst_ptrs[GGML_Q5_K_MAX_K];
                 for (int k = 0; k < K; ++k) {
                     const int64_t i11 = ir1_off + k;
-                    y_ptrs[k]   = (const block_q8_K *) ((const char *) wdata_q8k + i11 * col_stride_q8k);
+                    const block_q8_K * yp = (const block_q8_K *) ((const char *) wdata_q8k + i11 * col_stride_q8k);
+                    ggml_q5_k_pack_y_col_avx512(&py_q5k.e[k * nb], yp, nb);
+                    y_cols[k]   = &py_q5k.e[k * nb];
                     dst_ptrs[k] = (float *) ((char *) dst->data + i11 * nb1);
                 }
-                ggml_q5_k_pack_y_strip_avx512(&py_q5k, y_ptrs, K, nb);
-                ggml_q5_k_gemm_strip_avx512((const char *) src0->data, nb01, ir0_start, ir0_end, nb, &py_q5k, dst_ptrs, K);
+                ggml_q5_k_gemm_cols_avx512((const char *) src0->data, nb01, ir0_start, ir0_end, nb, y_cols, dst_ptrs, K);
             }
         }
         ggml_compute_forward_mul_mat_scale(params, dst);
@@ -1807,7 +1808,8 @@ static void ggml_compute_forward_mul_mat_id_one_expert(
         const bool fuse_nvfp4_scale,
         const bool src1_cont,
         const size_t row_size,
-        const void * wdata) {
+        const void * wdata,
+        const void * prepacked_y) {
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids  = dst->src[2];
@@ -1831,24 +1833,29 @@ static void ggml_compute_forward_mul_mat_id_one_expert(
                 expert_scale = *(const float *) (sd + (ggml_nelements(sc) == ne02 ? cur_a * sc->nb[0] : 0));
             }
             static _Thread_local ggml_nvfp4_packed_y_t py;
+            const ggml_nvfp4_y_elem_t * pre_nv = (const ggml_nvfp4_y_elem_t *) prepacked_y;
             const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
             for (int64_t ir1_off = 0; ir1_off < cne1; ir1_off += GGML_NVFP4_MAX_K) {
                 const int K = (int) MIN((int64_t) GGML_NVFP4_MAX_K, cne1 - ir1_off);
-                const block_q8_0 * y_ptrs[GGML_NVFP4_MAX_K];
+                const ggml_nvfp4_y_elem_t * y_cols[GGML_NVFP4_MAX_K];
                 float * dst_ptrs[GGML_NVFP4_MAX_K];
                 for (int k = 0; k < K; ++k) {
                     const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1_off + k);
                     const int64_t i11 = rm.i1 % ne11;
                     const int64_t i12 = rm.i2;
-                    const char * src1_col = (const char *) wdata +
-                        (src1_cont || src1->type != vec_dot_type
-                        ? (i11 + i12 * ne11) * row_size
-                        : (i11 * nb11 + i12 * nb12));
-                    y_ptrs[k]   = (const block_q8_0 *) src1_col;
                     dst_ptrs[k] = (float *) ((char *) dst->data + (rm.i1 * nb1 + i12 * nb2));
+                    if (pre_nv != NULL) {
+                        y_cols[k] = &pre_nv[i12 * nb];
+                    } else {
+                        const char * src1_col = (const char *) wdata +
+                            (src1_cont || src1->type != vec_dot_type
+                            ? (i11 + i12 * ne11) * row_size
+                            : (i11 * nb11 + i12 * nb12));
+                        ggml_nvfp4_pack_y_col_avx512(&py.e[k * nb], (const block_q8_0 *) src1_col, nb);
+                        y_cols[k] = &py.e[k * nb];
+                    }
                 }
-                ggml_nvfp4_pack_y_strip_avx512(&py, y_ptrs, K, nb);
-                ggml_nvfp4_gemm_strip_avx512(src0_cur, nb01, ir0_start, ir0_end, nb, &py, dst_ptrs, K, expert_scale);
+                ggml_nvfp4_gemm_cols_avx512(src0_cur, nb01, ir0_start, ir0_end, nb, y_cols, dst_ptrs, K, expert_scale);
             }
         }
         return;
@@ -1889,28 +1896,35 @@ static void ggml_compute_forward_mul_mat_id_one_expert(
         if (ir0_start < ir0_end) {
             const int nb = (int) (ne00 / QK_K);
             static _Thread_local ggml_q5_k_packed_y_t py_q5k;
+            const ggml_q5_k_y_entry_t * pre_q5 = (const ggml_q5_k_y_entry_t *) prepacked_y;
             const enum ggml_type vec_dot_type = type_traits_cpu[src0->type].vec_dot_type;
             for (int64_t ir1_off = 0; ir1_off < cne1; ir1_off += GGML_Q5_K_MAX_K) {
                 const int K = (int) MIN((int64_t) GGML_Q5_K_MAX_K, cne1 - ir1_off);
-                const block_q8_K * y_ptrs[GGML_Q5_K_MAX_K];
+                const ggml_q5_k_y_entry_t * y_cols[GGML_Q5_K_MAX_K];
                 float * dst_ptrs[GGML_Q5_K_MAX_K];
                 for (int k = 0; k < K; ++k) {
                     const struct mmid_row_mapping rm = MMID_MATRIX_ROW(cur_a, ir1_off + k);
                     const int64_t i11 = rm.i1 % ne11;
                     const int64_t i12 = rm.i2;
-                    const char * src1_col = (const char *) wdata +
-                        (src1_cont || src1->type != vec_dot_type
-                        ? (i11 + i12 * ne11) * row_size
-                        : (i11 * nb11 + i12 * nb12));
-                    y_ptrs[k]   = (const block_q8_K *) src1_col;
                     dst_ptrs[k] = (float *) ((char *) dst->data + (rm.i1 * nb1 + i12 * nb2));
+                    if (pre_q5 != NULL) {
+                        y_cols[k] = &pre_q5[i12 * nb];
+                    } else {
+                        const char * src1_col = (const char *) wdata +
+                            (src1_cont || src1->type != vec_dot_type
+                            ? (i11 + i12 * ne11) * row_size
+                            : (i11 * nb11 + i12 * nb12));
+                        ggml_q5_k_pack_y_col_avx512(&py_q5k.e[k * nb], (const block_q8_K *) src1_col, nb);
+                        y_cols[k] = &py_q5k.e[k * nb];
+                    }
                 }
-                ggml_q5_k_pack_y_strip_avx512(&py_q5k, y_ptrs, K, nb);
-                ggml_q5_k_gemm_strip_avx512(src0_cur, nb01, ir0_start, ir0_end, nb, &py_q5k, dst_ptrs, K);
+                ggml_q5_k_gemm_cols_avx512(src0_cur, nb01, ir0_start, ir0_end, nb, y_cols, dst_ptrs, K);
             }
         }
         return;
     }
+#else
+    GGML_UNUSED(prepacked_y);
 #endif
     GGML_UNUSED(fuse_nvfp4_scale);
 
@@ -2107,28 +2121,49 @@ static void ggml_compute_forward_mul_mat_id(
     const size_t row_size_eval = ggml_row_size(vec_dot_type, ne10);
 
     bool fuse_nvfp4_scale = false;
+    const void * prepacked_y = NULL;
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__AVX512VNNI__)
+    static _Thread_local ggml_nvfp4_packed_y_t py_nvfp4_layer;
+    static _Thread_local ggml_q5_k_packed_y_t  py_q5k_layer;
     if (!params->use_ref && src0->type == GGML_TYPE_NVFP4 && dst->type == GGML_TYPE_F32 &&
             (ne00 % QK_NVFP4) == 0 && (ne00 / QK_NVFP4) <= GGML_NVFP4_MAX_NB) {
         const struct ggml_tensor * sc = dst->src[3];
         const bool per_ch_exp = sc != NULL && sc->ne[0] == ne0 && sc->ne[1] == ne02;
         fuse_nvfp4_scale = !per_ch_exp;
+        if (ne11 == 1 && ne12 > 0 && ne12 <= GGML_NVFP4_MAX_K) {
+            const int nb = (int) (ne00 / QK_NVFP4);
+            for (int64_t t = 0; t < ne12; ++t) {
+                const char * src1_col = (const char *) wdata_eval +
+                    (src1_cont || src1->type != vec_dot_type ? t * row_size_eval : t * nb12);
+                ggml_nvfp4_pack_y_col_avx512(&py_nvfp4_layer.e[t * nb], (const block_q8_0 *) src1_col, nb);
+            }
+            prepacked_y = py_nvfp4_layer.e;
+        }
+    } else if (!params->use_ref && src0->type == GGML_TYPE_Q5_K && dst->type == GGML_TYPE_F32 &&
+            (ne00 % QK_K) == 0 && (ne00 / QK_K) <= GGML_Q5_K_MAX_NB) {
+        if (ne11 == 1 && ne12 > 0 && ne12 <= GGML_Q5_K_MAX_K) {
+            const int nb = (int) (ne00 / QK_K);
+            for (int64_t t = 0; t < ne12; ++t) {
+                const char * src1_col = (const char *) wdata_eval +
+                    (src1_cont || src1->type != vec_dot_type ? t * row_size_eval : t * nb12);
+                ggml_q5_k_pack_y_col_avx512(&py_q5k_layer.e[t * nb], (const block_q8_K *) src1_col, nb);
+            }
+            prepacked_y = py_q5k_layer.e;
+        }
     }
 #endif
 
     ggml_cpu_moe_plan * moe_plan = ggml_cpu_moe_cache_active() ? ggml_cpu_moe_cache_get_plan(src0->data) : NULL;
     if (moe_plan != NULL) {
-        // Phase A: compute all RAM-cache HIT experts while io_uring fills NVMe misses in parallel!
         for (int32_t hi = 0; hi < moe_plan->n_hits; ++hi) {
             const int32_t cur_a = moe_plan->hits[hi].expert_id;
             const int64_t cne1  = matrix_row_counts[cur_a];
             ggml_compute_forward_mul_mat_id_one_expert(
                 params, dst, cur_a, cne1, moe_plan->hits[hi].data_ptr,
                 matrix_rows, atomic_current_chunk, tiled_scratch,
-                fuse_nvfp4_scale, src1_cont, row_size_eval, wdata_eval);
+                fuse_nvfp4_scale, src1_cont, row_size_eval, wdata_eval, prepacked_y);
         }
 
-        // Phase B: stream NVMe MISS experts out-of-order as each io_uring CQE completes
         for (int32_t mi = 0; mi < moe_plan->n_misses; ++mi) {
             const ggml_cpu_moe_exec_item item = ggml_cpu_moe_cache_acquire_miss(moe_plan, mi, ith);
             const int32_t cur_a = item.expert_id;
@@ -2136,7 +2171,7 @@ static void ggml_compute_forward_mul_mat_id(
             ggml_compute_forward_mul_mat_id_one_expert(
                 params, dst, cur_a, cne1, item.data_ptr,
                 matrix_rows, atomic_current_chunk, tiled_scratch,
-                fuse_nvfp4_scale, src1_cont, row_size_eval, wdata_eval);
+                fuse_nvfp4_scale, src1_cont, row_size_eval, wdata_eval, prepacked_y);
         }
 
         ggml_barrier(params->threadpool);
@@ -2153,7 +2188,7 @@ static void ggml_compute_forward_mul_mat_id(
             ggml_compute_forward_mul_mat_id_one_expert(
                 params, dst, cur_a, cne1, src0_cur,
                 matrix_rows, atomic_current_chunk, tiled_scratch,
-                fuse_nvfp4_scale, src1_cont, row_size_eval, wdata_eval);
+                fuse_nvfp4_scale, src1_cont, row_size_eval, wdata_eval, prepacked_y);
         }
     }
 

@@ -7,6 +7,11 @@
 #include <stdint.h>
 #include <stddef.h>
 
+static inline __m512 ggml_situ_rcp_nr_avx512(__m512 d) {
+    const __m512 r0 = _mm512_rcp14_ps(d);
+    return _mm512_mul_ps(r0, _mm512_fnmadd_ps(d, r0, _mm512_set1_ps(2.0f)));
+}
+
 static inline __m512 ggml_situ_exp_avx512(__m512 x) {
     const __m512 lo     = _mm512_set1_ps(-87.33654475f);
     const __m512 hi     = _mm512_set1_ps(88.37626266f);
@@ -40,7 +45,7 @@ static inline __m512 ggml_situ_exp_avx512(__m512 x) {
 static inline __m512 ggml_situ_sigmoid_avx512(__m512 x) {
     const __m512 one = _mm512_set1_ps(1.0f);
     const __m512 nx  = _mm512_xor_ps(x, _mm512_set1_ps(-0.0f));
-    return _mm512_div_ps(one, _mm512_add_ps(one, ggml_situ_exp_avx512(nx)));
+    return ggml_situ_rcp_nr_avx512(_mm512_add_ps(one, ggml_situ_exp_avx512(nx)));
 }
 
 static inline __m512 ggml_situ_tanh_avx512(__m512 x) {
@@ -60,7 +65,7 @@ static inline __m512 ggml_situ_tanh_avx512(__m512 x) {
     const __m512i sign = _mm512_and_epi32(xi, sign_mask);
 
     const __m512 e    = ggml_situ_exp_avx512(_mm512_mul_ps(neg2, _mm512_min_ps(ax, cap)));
-    const __m512 t_hi = _mm512_div_ps(_mm512_sub_ps(one, e), _mm512_add_ps(one, e));
+    const __m512 t_hi = _mm512_mul_ps(_mm512_sub_ps(one, e), ggml_situ_rcp_nr_avx512(_mm512_add_ps(one, e)));
 
     const __m512 x2   = _mm512_mul_ps(ax, ax);
     __m512 t_lo = _mm512_fmadd_ps(x2, p4, p3);

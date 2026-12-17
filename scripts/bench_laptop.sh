@@ -104,14 +104,16 @@ run_case() {
     local label="$1"
     shift
     local ub="${UB:-32}"
+    local nth="${NTH:-$N_PHYS}"
+    local cpus="${CPUS:-$PHYS_CPUS}"
     echo "" | tee -a "$LOG_FILE"
     echo "================================================================" | tee -a "$LOG_FILE"
     echo "CASE: $label" | tee -a "$LOG_FILE"
     echo "================================================================" | tee -a "$LOG_FILE"
 
-    taskset -c "$PHYS_CPUS" "$BUILD_DIR/bin/llama-cli" \
+    taskset -c "$cpus" "$BUILD_DIR/bin/llama-cli" \
         -m "$MODEL" \
-        -t "$N_PHYS" -tb "$N_PHYS" \
+        -t "$nth" -tb "$nth" \
         -c "$CTX" -n "$N_PRED" \
         -b 128 -ub "$ub" \
         -nr \
@@ -141,12 +143,19 @@ if (( HAS_CUDA == 1 )); then
     fi
 
     if [[ -f "$DRAFT" ]]; then
-        run_case "4b. MX450 ALL-24 attn + FULL DSpark on GPU + Q8_0 KV, n_max=2" \
+        run_case "4b. MX450 ALL-24 attn + FULL DSpark on GPU + Q8_0 KV (4T, n_max=2)" \
             "${OT_MX450_ALL24_DRAFT[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
             "${DRAFT_MX450_FULL[@]}" --spec-draft-n-max 2
 
+        if (( N_PHYS >= 4 )); then
+            CPUS3=$(echo "$PHYS_CPUS" | awk -F, '{print $1","$2","$3}')
+            NTH=3 CPUS="$CPUS3" run_case "4b-3T. MX450 ALL-24 attn + FULL DSpark on GPU + Q8_0 KV (3T + 1 free core for kcryptd/CUDA, n_max=2)" \
+                "${OT_MX450_ALL24_DRAFT[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
+                "${DRAFT_MX450_FULL[@]}" --spec-draft-n-max 2
+        fi
+
         if (( SKIP_PROFILE == 0 )); then
-            INKLING_PROFILE=1 run_case "4p. PROFILE ONLY (do not compare tok/s): 4b phase/op breakdown" \
+            INKLING_PROFILE=1 run_case "4p. PROFILE ONLY (do not compare tok/s): 4b 4T phase/op breakdown" \
                 "${OT_MX450_ALL24_DRAFT[@]}" --cpu-moe-cache-mib "$CACHE_MIB_DSPARK" \
                 "${DRAFT_MX450_FULL[@]}" --spec-draft-n-max 2
         fi
